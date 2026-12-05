@@ -30,7 +30,7 @@ from optimizer_settings import bid_settings
 _SETTINGS = bid_settings()
 MIN_BID, MAX_BID = _SETTINGS.minimum, _SETTINGS.maximum
 PROTECT_MULTIPLIER, TAPER_MULTIPLIER, PRIME_MULTIPLIER = _SETTINGS.protect, _SETTINGS.taper, _SETTINGS.prime
-ACOS_CEILING, ACOS_MIN_SPEND = _SETTINGS.acos_ceiling, _SETTINGS.min_spend
+ACOS_CEILING, ACOS_MIN_SPEND = min(.30, _SETTINGS.acos_ceiling), _SETTINGS.min_spend
 ACOS_REDUCE_MULTIPLIER = _SETTINGS.reduce
 ACOS_SEVERE_MULTIPLIER = _SETTINGS.severe
 ACOS_ZERO_SALES_MULTIPLIER = _SETTINGS.zero_sales
@@ -49,10 +49,10 @@ def _acos_protected_bid(
     """Cap inefficient campaigns below Amazon's suggestion; never raise them."""
     spend = float(metrics.get("spend") or 0.0)
     sales = float(metrics.get("sales") or 0.0)
+    if current_bid is not None and spend > 0 and (sales <= 0 or spend / sales > ACOS_CEILING):
+        daypart_bid = min(daypart_bid, current_bid)
     if spend < ACOS_MIN_SPEND:
         return daypart_bid, False, None
-    if current_bid is not None and (sales <= 0 or spend / sales > ACOS_CEILING):
-        daypart_bid = min(daypart_bid, current_bid)
     if sales <= 0:
         return min(daypart_bid, _clamp_bid(suggested_bid * ACOS_ZERO_SALES_MULTIPLIER)), True, "zero_sales"
     acos = spend / sales
@@ -93,6 +93,18 @@ def _target_bid_from_baseline(base_bid: float, mode: str) -> float:
     if mode == "TAPER":
         return _clamp_bid(base_bid * TAPER_MULTIPLIER)
     return _clamp_bid(base_bid * PRIME_MULTIPLIER)
+
+
+def _competitive_prime_bid(recommendation, metrics, metrics_fresh):
+    """Use the high end of Amazon's recommendation only with observed efficiency."""
+    high = float(recommendation.get("high") or 0)
+    suggested = float(recommendation.get("suggested") or 0)
+    spend = float(metrics.get("spend") or 0)
+    sales = float(metrics.get("sales") or 0)
+    if (metrics_fresh and high >= suggested > 0 and spend >= ACOS_MIN_SPEND
+            and sales > 0 and spend / sales <= ACOS_CEILING):
+        return high
+    return None
 
 
 def _sales_accelerator_bid_multipliers() -> Dict[str, float]:
@@ -194,11 +206,14 @@ def api_retune_existing_bids(
             suggested_bid = float(recommendation.get("suggested") or 0.0)
             base_bid = suggested_bid or float(baseline.get(ad_group_id) or current_bid)
             bid_source = "amazon_suggested_bid" if suggested_bid else "baseline_fallback"
-            daypart_bid = _target_bid_from_baseline(base_bid, mode)
             campaign_id = str(ad_group.get("campaignId") or "")
             sales_multiplier = float(sales_multipliers.get(campaign_id, 1.0))
-            daypart_bid = _clamp_bid(daypart_bid * sales_multiplier)
             metrics = campaign_metrics.get(campaign_id, {})
+            competitive_bid = _competitive_prime_bid(recommendation, metrics, metrics_fresh) if mode == "PRIME" else None
+            daypart_bid = _clamp_bid(_target_bid_from_baseline(base_bid, mode) * sales_multiplier)
+            if competitive_bid is not None:
+                daypart_bid = _clamp_bid(competitive_bid)
+                bid_source = "amazon_recommended_range_high"
             new_bid, circuit_breaker_active, adjustment_reason = _acos_protected_bid(
                 daypart_bid, base_bid, metrics, current_bid=current_bid
             )
@@ -215,6 +230,7 @@ def api_retune_existing_bids(
                 "baselineBid": round(base_bid, 2),
                 "bidSource": bid_source,
                 "amazonSuggestedBid": round(suggested_bid, 2) if suggested_bid else None,
+                "amazonRecommendedHigh": recommendation.get("high"),
                 "daypartBid": daypart_bid,
                 "newBid": new_bid,
                 "mode": mode,

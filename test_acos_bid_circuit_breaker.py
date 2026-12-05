@@ -57,3 +57,19 @@ def test_amazon_update_outcome_counts_partial_failures():
 
 def test_amazon_update_outcome_does_not_assume_ambiguous_response_succeeded():
     assert server_with_bids._amazon_update_outcome({}, 3) == (0, 0)
+
+
+def test_prime_uses_high_amazon_recommendation_only_with_healthy_fresh_acos():
+    recommendation = {"suggested": 1.20, "high": 1.65}
+    assert server_with_bids._competitive_prime_bid(recommendation, {"spend": 30, "sales": 100}, True) == 1.65
+    assert server_with_bids._competitive_prime_bid(recommendation, {"spend": 31, "sales": 100}, True) is None
+    assert server_with_bids._competitive_prime_bid(recommendation, {"spend": 30, "sales": 100}, False) is None
+    assert server_with_bids._competitive_prime_bid(recommendation, {"spend": 5, "sales": 100}, True) is None
+    assert server_with_bids._competitive_prime_bid({"suggested": 1.20}, {"spend": 30, "sales": 100}, True) is None
+
+
+def test_over_target_blocks_increase_before_reduction_threshold():
+    bid, _, _ = server_with_bids._acos_protected_bid(
+        daypart_bid=1.50, suggested_bid=1.25, metrics={"spend": 10, "sales": 25}, current_bid=1.00,
+    )
+    assert bid == 1.00
