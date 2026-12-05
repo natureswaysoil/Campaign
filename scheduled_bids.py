@@ -1,10 +1,12 @@
 """Persist performance reports across Cloud Run instances before dayparting."""
 import time
+from collections import Counter
 import json
 from datetime import timedelta
 from requests import HTTPError
 from fastapi.responses import JSONResponse
 from automation_store import GCSState, StateBusy
+from bid_diagnostics import hold_category
 from scheduled_harvest import eastern_day
 from safety import live_requested
 import optimize_campaigns as core
@@ -87,7 +89,11 @@ def retune_tick(payload, retune):
                     content = client.download_binary(url)
                     phase = 'parse'
                     summary, per = summarize(core.parse_report_json_bytes(content))
-                    state.update(summary=summary, per_campaign=per, ts=time.time())
+                    if not per:
+                        return _report_failure(store, state, phase, 'no_campaign_metrics', replace_report=True)
+                    loaded_at = time.time()
+                    state.update(summary=summary, per_campaign=per, ts=loaded_at,
+                                 last_report_loaded_at=loaded_at)
                     state.pop('report_id')
                     state.pop('requested_at', None)
                     store.save(state)
@@ -96,16 +102,27 @@ def retune_tick(payload, retune):
                 phase = 'apply'
                 response = retune(payload)
                 result = json.loads(response.body)
-                if response.status_code >= 400 or result.get('error') is True or result.get('success') is False:
+                holds = Counter(
+                    hold_category(row.get('reason'))
+                    for key in ('ad_group_outcomes', 'keyword_dayparting')
+                    for row in result.get(key, {}).get('outcomes', [])
+                    if row.get('status') == 'blocked'
+                )
+                failed = response.status_code >= 400 or result.get('error') is True or result.get('success') is False
+                result = {key: result[key] for key in ('success', 'status', 'bid_outcomes',
+                          'updates_applied', 'update_errors', 'keyword_dayparting') if key in result}
+                if 'keyword_dayparting' in result:
+                    result['keyword_dayparting'] = {
+                        key: result['keyword_dayparting'][key]
+                        for key in ('updates_applied', 'update_errors') if key in result['keyword_dayparting']
+                    }
+                if holds:
+                    result['hold_reasons'] = dict(holds)
+                if failed:
                     counts = result.get('bid_outcomes') or {}
                     category = ('unconfirmed_bid_update' if counts.get('unconfirmed') else
                                 'rejected_bid_update' if counts.get('rejected') else
                                 'stale_metrics' if result.get('retryable') is True else 'retune_failed')
-                    result = {key: result[key] for key in ('bid_outcomes', 'updates_applied',
-                              'update_errors', 'keyword_dayparting') if key in result}
-                    if 'keyword_dayparting' in result:
-                        result['keyword_dayparting'] = {key: value for key, value in result['keyword_dayparting'].items()
-                                                        if key in ('updates_applied', 'update_errors')}
                     result.update(success=False, status='execution_failure', diagnostic={
                         'phase': phase, 'category': category, 'retryable': category == 'stale_metrics',
                         'http_status': response.status_code})

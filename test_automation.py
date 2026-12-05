@@ -177,6 +177,7 @@ def test_scheduled_metrics_request_poll_apply():
         assert scheduled_bids.retune_tick({'apply_live': True}, retune).status_code == 200
         retune.assert_called_once()
         assert state.data['per_campaign']['c1']['sales'] == 100
+        assert state.data['last_report_loaded_at'] == state.data['ts']
 
 
 @pytest.mark.parametrize('failure,phase,category', [
@@ -214,6 +215,57 @@ def test_bid_report_recovers_without_applying(failure, phase, category):
     if failure == 'expired_url':
         assert report['diagnostic']['http_status'] == 403
     assert 'private' not in json.dumps(report)
+
+
+def test_completed_empty_bid_report_does_not_call_retune():
+    state = MemoryState()
+    state.data = {'report_id': 'empty', 'requested_at': scheduled_bids.time.time()}
+    amazon = MagicMock()
+    amazon.get.return_value = {'status': 'COMPLETED', 'url': 'https://example.test/report'}
+    amazon.download_binary.return_value = b'[]'
+    retune = MagicMock()
+    with patch.object(scheduled_bids, 'GCSState', return_value=state), patch.object(
+        scheduled_bids.core, 'AmazonAdsClient', return_value=amazon
+    ):
+        response = scheduled_bids.retune_tick({'apply_live': True}, retune)
+    assert response.status_code == 503
+    assert state.data['last_result']['diagnostic']['category'] == 'no_campaign_metrics'
+    assert 'report_id' not in state.data
+    assert 'last_report_loaded_at' not in state.data
+    retune.assert_not_called()
+
+
+def test_monitor_shows_only_allowlisted_bid_hold_counts():
+    from scripts.monitor_automation import summarize
+
+    state = MemoryState()
+    now = scheduled_bids.time.time()
+    state.data = {'summary': {}, 'per_campaign': {'1': {}}, 'ts': now,
+                  'last_report_loaded_at': now}
+    retune = MagicMock(return_value=JSONResponse({
+        'success': True, 'status': 'safety_hold',
+        'ad_group_outcomes': {'outcomes': [
+            {'status': 'blocked', 'reason': 'Product ad lacks verified ASIN economics: private-id'},
+            {'status': 'blocked', 'reason': 'private vendor data'},
+        ]},
+        'keyword_dayparting': {'outcomes': [
+            {'status': 'blocked', 'reason': 'insufficient_mature_conversion_data'},
+            {'status': 'blocked', 'reason': 'insufficient_mature_conversion_data'},
+        ]},
+    }))
+    with patch.object(scheduled_bids, 'GCSState', return_value=state), patch.object(
+        scheduled_bids.core, '_dash_summary_cache', {}
+    ):
+        assert scheduled_bids.retune_tick({'apply_live': True}, retune).status_code == 200
+    assert 'private' not in json.dumps(state.data)
+    state.data['last_result']['hold_reasons']['private legacy data'] = 4
+    bid = summarize({'profile': {'bid': state.data}})['profiles'][0]['bid']
+    assert bid['last_report_loaded_at'] == now
+    assert bid['hold_reasons'] == {
+        'missing_verified_asin_economics': 1,
+        'other_safety_hold': 1,
+        'insufficient_mature_conversion_data': 2,
+    }
 
 
 def test_bid_apply_failure_records_sanitized_outcome():

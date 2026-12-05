@@ -3,9 +3,14 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bid_diagnostics import HOLD_CATEGORIES
 
 
 def sync_summary(sync):
@@ -96,6 +101,12 @@ def summarize(states, now=None):
             if kind == 'bid':
                 entry['bid_outcomes'] = result.get('bid_outcomes', {})
                 entry['status'] = result.get('status')
+                entry['last_report_loaded_at'] = state.get('last_report_loaded_at')
+                holds = result.get('hold_reasons') or {}
+                entry['hold_reasons'] = {
+                    key: count for key, count in holds.items()
+                    if key in HOLD_CATEGORIES and type(count) is int and count > 0
+                }
                 diagnostic = result.get('diagnostic')
                 if isinstance(diagnostic, dict):
                     entry['diagnostic'] = {}
@@ -103,7 +114,7 @@ def summarize(states, now=None):
                         entry['diagnostic']['phase'] = diagnostic['phase']
                     if diagnostic.get('category') in {
                         'terminal_report', 'pending_timeout', 'missing_download_url', 'report_unavailable',
-                        'http_error', 'invalid_report', 'unexpected_error', 'unconfirmed_bid_update',
+                        'http_error', 'invalid_report', 'no_campaign_metrics', 'unexpected_error', 'unconfirmed_bid_update',
                         'rejected_bid_update', 'stale_metrics', 'retune_failed',
                     }:
                         entry['diagnostic']['category'] = diagnostic['category']
