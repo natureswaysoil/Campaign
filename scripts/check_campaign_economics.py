@@ -16,9 +16,7 @@ def main():
     policy_data = GCSState("profit-policy").read().get("policy")
     policy = Policy.model_validate(policy_data) if policy_data else None
     result = audit(AmazonAdsClient(), data.get("products", {}), policy,
-                   data.get("metrics", []))
-    result["campaigns"] = [c for c in result["campaigns"]
-                            if c["campaign_id"] in CAMPAIGNS]
+                   data.get("metrics", []), campaign_ids=CAMPAIGNS)
     print(json.dumps(result, indent=2))
 
 

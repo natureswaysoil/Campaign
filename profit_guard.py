@@ -282,12 +282,12 @@ class Guard:
         return result
 
 
-def guarded_write(client, method, endpoint, body, send):
+def guarded_write(client, method, endpoint, body, send, *, approved_ad_group_bids=None):
     key, _ = ENDPOINTS[endpoint]
     rows = body.get(key, []) if isinstance(body, dict) else []
     if not rows or not isinstance(rows, list):
         raise GuardBlocked('Expected nonempty mutation batch')
-    if restrictive_only(method, rows):
+    if approved_ad_group_bids is None and restrictive_only(method, rows):
         return send(body)
     store = GCSState('profit-write-guard')
     with store.locked() as ledger:
@@ -295,7 +295,20 @@ def guarded_write(client, method, endpoint, body, send):
         raw_policy = GCSState('profit-policy').read().get('policy')
         policy = Policy.model_validate(raw_policy) if raw_policy else None
         guard = Guard(client, data, policy, ledger, time.time())
+        if approved_ad_group_bids is not None:
+            expected_bid, approved_bid = approved_ad_group_bids
+            if method != 'PUT' or endpoint != '/sp/adGroups' or len(rows) != 1:
+                raise GuardBlocked('Expected one ad group bid update')
+            old = guard.old_entity(endpoint, rows[0], method)
+            if old.get('defaultBid') is None or float(old['defaultBid']) != expected_bid:
+                raise GuardBlocked('Current bid changed since preview')
+            if str(old.get('state', '')).upper() != 'ENABLED' or str(
+                guard.campaigns.get(str(rows[0]['campaignId']), {}).get('state', '')
+            ).upper() != 'ENABLED':
+                raise GuardBlocked('Campaign or ad group is no longer enabled')
         prepared = guard.prepare(method, endpoint, body)
+        if approved_ad_group_bids is not None and prepared[key][0].get('defaultBid') != approved_bid:
+            raise GuardBlocked('Economic CPC cap changed the approved bid')
         today = datetime.fromtimestamp(guard.now, ET).date().isoformat()
         days = ledger.setdefault('budget_days', {})
         day = days.setdefault(today, {})
@@ -349,9 +362,11 @@ def bid_preflight(client, endpoint, row, *, data=None, policy=None, now=None):
         policy.product_exploration[p['asin']].model_dump() if p['asin'] in policy.product_exploration
         else {'cvr': policy.exploration_cvr, 'daily_budget': policy.exploration_daily_budget}
     ) for p in products} if policy else {}
-    result = {'id': str(row.get(id_key, '')), 'evidence': details}
+    result = {'id': str(row.get(id_key, '')), 'evidence': details,
+              'policy_target_acos': policy.target_acos if policy else None}
     try:
         result['economic_cpc_cap'] = guard.ceiling(cid, merged)
+        result['configured_default_bid_cap'] = result['economic_cpc_cap'] / guard.effective_factor(guard.campaigns[cid])
     except GuardBlocked as exc:
         result['ceiling_reason'] = str(exc)
     # A diagnostic without a proposal asks whether any increase is currently allowed.

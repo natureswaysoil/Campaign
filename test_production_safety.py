@@ -107,7 +107,7 @@ def test_bad_campaign_never_raises_current_bid(metrics):
 @pytest.mark.parametrize('age,has_metrics,live', [(0, True, True), (0, False, True), (3600, True, True), (0, True, False)])
 def test_retune_safety_at_http_boundary(age, has_metrics, live):
     amazon = MagicMock()
-    amazon.list_ad_groups.return_value = [{'adGroupId': 'a1', 'campaignId': 'c1', 'defaultBid': .20}]
+    amazon.list_ad_groups.return_value = [{'adGroupId': 'a1', 'campaignId': 'c1', 'defaultBid': .20, 'state': 'ENABLED'}]
     amazon.list_campaigns.return_value = [{'campaignId': 'c1', 'state': 'ENABLED'}]
     amazon.list_keywords.return_value = []
     amazon.get_ad_group_bid_recommendation.return_value = {'suggested': 2.0}
@@ -119,11 +119,14 @@ def test_retune_safety_at_http_boundary(age, has_metrics, live):
           patch.object(bids, '_load_baseline_bids', return_value={}),
           patch.object(bids, '_save_baseline_bids') as save,
           patch.object(bids, 'get_budget_protection_mode', return_value='PRIME')):
-        response = client.post('/api/retune-existing-bids', json={'apply_live': live}, headers=HEADERS)
-    if age:
+        response = client.post('/api/retune-existing-bids', json={
+            'apply_live': live, 'campaign_id': 'c1', 'ad_group_id': 'a1',
+            'expected_current_bid': .20, 'approved_bid': .19,
+        }, headers=HEADERS)
+    if age or (live and not has_metrics):
         assert response.status_code == 503
     else:
-        assert response.status_code == 200
+        assert response.status_code == (409 if live else 200)
         assert response.json()['preview'][0]['newBid'] <= .20
     amazon.put.assert_not_called()
     if not live:
@@ -159,3 +162,72 @@ def test_live_report_explicitly_arms_selected_actions():
     settings = save.call_args.args[0]['settings']
     assert settings['apply_live'] is settings['apply_negatives'] is True
     assert settings['apply_winners'] is False
+
+
+def test_production_dashboard_lists_paused_without_bid_lookup():
+    amazon = MagicMock()
+    amazon.list_campaigns.return_value = [
+        {'campaignId': '1', 'state': 'ENABLED'},
+        {'campaignId': '2', 'state': 'PAUSED'},
+        {'campaignId': '3', 'state': 'ARCHIVED'},
+    ]
+    with patch.object(core, 'AmazonAdsClient', return_value=amazon), patch.object(
+        core, '_get_cached_dashboard_summary', return_value=({}, {})
+    ):
+        response = client.get('/api/dashboard-data', headers=HEADERS)
+    assert response.status_code == 200
+    assert [row['campaignId'] for row in response.json()['campaigns']] == ['1', '2']
+    assert response.json()['paused_campaign_count'] == 1
+    amazon.list_ad_groups.assert_not_called()
+    amazon.list_keywords.assert_not_called()
+
+
+def test_manual_live_retune_requires_one_entity_before_loading_amazon():
+    with patch.object(bids, 'AmazonAdsClient') as amazon:
+        response = client.post('/api/retune-existing-bids', json={'apply_live': True}, headers=HEADERS)
+    assert response.status_code == 422
+    amazon.assert_not_called()
+
+
+@pytest.mark.parametrize('readback,expected_status', [(.18, 200), (.20, 502)])
+def test_manual_bid_apply_checks_approval_and_readback(readback, expected_status):
+    amazon = MagicMock()
+    amazon.list_campaigns.return_value = [{'campaignId': 'c1', 'state': 'ENABLED'}]
+    group = {'adGroupId': 'a1', 'campaignId': 'c1', 'defaultBid': .20, 'state': 'ENABLED'}
+    amazon.list_ad_groups.side_effect = [[group, {**group, 'adGroupId': 'a2'}],
+                                       [{**group, 'defaultBid': readback}]]
+    amazon.get_ad_group_bid_recommendation.return_value = {'suggested': .10, 'high': .30}
+    amazon._request_raw.return_value = {'adGroups': {'success': [{'adGroupId': 'a1'}]}}
+    with (
+        patch.object(bids, 'AmazonAdsClient', return_value=amazon),
+        patch.object(core, '_get_cached_dashboard_summary', return_value=({}, {'c1': {'sales': 100, 'spend': 20}})),
+        patch.object(core, '_dash_summary_cache', {'ts': time.time()}),
+        patch.object(bids, 'get_budget_protection_mode', return_value='PRIME'),
+        patch.object(bids, '_load_baseline_bids', return_value={}),
+        patch.object(bids, 'retune_keywords') as keywords,
+        patch('profit_guard.bid_preflight', return_value={'prepared': {'defaultBid': .18}}),
+        patch('profit_guard.guarded_write', side_effect=lambda c, m, e, body, send, **kwargs: send({
+            'adGroups': [{**body['adGroups'][0], 'defaultBid': .18}],
+        })) as guard,
+    ):
+        response = client.post('/api/retune-existing-bids', headers=HEADERS, json={
+            'apply_live': True, 'campaign_id': 'c1', 'ad_group_id': 'a1',
+            'expected_current_bid': .20, 'approved_bid': .18,
+        })
+    assert response.status_code == expected_status
+    assert response.json()['readbackMatched'] == (expected_status == 200)
+    assert guard.call_args.kwargs == {'approved_ad_group_bids': (.20, .18)}
+    amazon._request_raw.assert_called_once_with('PUT', '/sp/adGroups', {'adGroups': [
+        {'campaignId': 'c1', 'adGroupId': 'a1', 'defaultBid': .18},
+    ]})
+    keywords.assert_not_called()
+
+
+def test_deploy_workflow_does_not_run_live_automation():
+    from pathlib import Path
+
+    workflow = (Path(__file__).parent / '.github/workflows/deploy-cloud-run.yml').read_text()
+    assert '/health' in workflow
+    for command in ('setup-scheduler.sh', 'activate_profit_controls.py', 'import_verified_costs.py',
+                    'enable_orchid_exploration.py', 'scheduler jobs', 'apply_live'):
+        assert command not in workflow
