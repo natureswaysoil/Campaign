@@ -11,9 +11,9 @@ def _positive(value):
         return None
 
 
-def enrich_campaign_bids(client, campaigns):
+def enrich_campaign_bids(client, campaigns, *, campaign_id=None):
     try:
-        groups = client.list_ad_groups()
+        groups = client.list_ad_groups(campaign_id) if campaign_id is not None else client.list_ad_groups()
     except Exception:
         for campaign in campaigns:
             campaign['bidDataStatus'] = 'unavailable'
@@ -23,6 +23,11 @@ def enrich_campaign_bids(client, campaigns):
         cid = str(campaign.get('campaignId') or '')
         active = [g for g in groups if str(g.get('campaignId')) == cid and str(g.get('state', '')).upper() == 'ENABLED']
         gids = {str(g.get('adGroupId')) for g in active}
+        if campaign_id is not None:
+            campaign['adGroups'] = [
+                {'id': str(g['adGroupId']), 'name': g.get('name') or str(g['adGroupId'])}
+                for g in active if g.get('adGroupId')
+            ]
         values = [_positive(g.get('defaultBid')) for g in active]
         complete = True
         # Explicit keyword and target bids can override ad-group defaults.

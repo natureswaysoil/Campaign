@@ -9,12 +9,16 @@ from optimize_campaigns import AmazonAdsClient
 from profit_intelligence import Policy, cpc_ceiling, mature_rows
 
 
-def audit(client, products, policy=None, metrics=None, now=None):
+def audit(client, products, policy=None, metrics=None, now=None, *, campaign_ids=None):
     now = time.time() if now is None else now
     metrics = metrics or []
     results = []
+    found = set()
     for campaign in client.list_campaigns():
         cid = str(campaign["campaignId"])
+        if campaign_ids is not None and cid not in campaign_ids:
+            continue
+        found.add(cid)
         rows = [row for row in client.list_product_ads(cid)
                 if row.get("state") != "ARCHIVED"]
         items = []
@@ -51,14 +55,16 @@ def audit(client, products, policy=None, metrics=None, now=None):
                     # Restrict output to known non-secret diagnostic categories.
                     msg = str(exc)
                     permitted = {"insufficient_mature_conversion_data",
-                                 "stale_economics", "stale_price_or_fees",
+                                 "stale_price_or_fees",
                                  "missing_or_stale_inventory",
                                  "missing_or_stale_sales_velocity"}
                     entry["readiness"] = msg if msg in permitted else "economic_validation_failed"
             items.append(entry)
-        if items:
-            results.append({"campaign_id": cid, "products": items})
-    return {"read_only": True, "campaigns": results}
+        if items or campaign_ids is not None:
+            results.append({"campaign_id": cid, "state": campaign.get("state"), "products": items})
+    return {"read_only": True, "campaigns": results,
+            "missing_campaign_ids": sorted((campaign_ids or set()) - found),
+            "policy_target_acos": policy.target_acos if policy else None}
 
 
 if __name__ == "__main__":

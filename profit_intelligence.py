@@ -44,6 +44,7 @@ class Policy(StrictModel):
     exploration_daily_budget: float = Field(default=5., gt=0, le=25)
     exploration_cvr: float = Field(default=0, ge=0, le=.03)
     spend_buffer: float = Field(default=.15, ge=.05, le=.5)
+    # Accepted for previously saved policies. Verified costs no longer expire by age.
     costs_max_age_days: int = Field(default=30, ge=1, le=90)
     data_max_age_hours: float = Field(default=36, gt=0, le=72)
     inventory_max_age_hours: float = Field(default=24, gt=0, le=48)
@@ -190,8 +191,6 @@ def totals(rows):
 
 def economics(product, policy, now):
     p = Product.model_validate(product)
-    if not fresh(p.updated_at, policy.costs_max_age_days * 24, now):
-        raise ValueError('stale_economics')
     if not fresh(p.market_at or p.updated_at, policy.data_max_age_hours, now):
         raise ValueError('stale_price_or_fees')
     margin = (p.price - p.cogs - p.fees - p.shipping - p.other_cost) / p.price

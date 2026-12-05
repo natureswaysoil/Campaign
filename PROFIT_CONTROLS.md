@@ -192,13 +192,23 @@ FBM sync, API authentication and experiment eligibility.
 - https://developer-docs.amazon/sp-api/reference/getinventorysummaries
 - https://sell.amazon.com/tools/manage-your-experiments
 
-Deployment now runs `scripts/activate_profit_controls.py`: it attaches existing,
-complete SP-API Secret Manager bindings, provisions the profit scheduler using the
-existing scheduler identity, and reports only presence/counts for activation data.
-It never creates costs or chooses a spending limit. Missing SP-API secrets are
-reported by name; missing cloud permissions fail the setup step explicitly.
-The runtime identity must already have access to any attached secret versions.
+Deployment verifies the Cloud Run health endpoint. Scheduler provisioning,
+live controls, and private cost import run separately after owner approval.
+The existing scripts are `setup-scheduler.sh`, `scripts/activate_profit_controls.py`,
+and `scripts/import_verified_costs.py`. The profit activation script can resume a
+paused job. Use `python -m scripts.check_campaign_economics` from the authenticated
+runtime environment for a read-only check of the three tracked campaigns.
+The check reports visibility, campaign state, and economic eligibility. Saved
+verified costs remain valid until replaced. Prices, fees, inventory, and sales
+velocity still have freshness requirements. Update costs when the owner confirms
+new amounts, including SKU-specific exceptions.
 
+A manual bid preview can select one enabled campaign and ad group through
+`POST /api/retune-existing-bids` with `campaign_id`, `ad_group_id`, and
+`apply_live: false`. Check `eligibleBid` and the hold reason. An approved live
+request for that same entity includes `expected_current_bid` and `approved_bid`.
+The account guard verifies both values again before the write. A separate Amazon
+read checks the resulting bid. Investigate an unconfirmed result before retrying.
 
 ## Eligibility diagnostics and isolated outcomes
 The Profit dashboard can inspect campaign, keyword or target eligibility using

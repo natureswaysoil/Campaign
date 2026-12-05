@@ -6,6 +6,7 @@ routes are registered, then adds the live bid-retune route that server.py expect
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -148,10 +149,65 @@ def api_retune_existing_bids(
     scheduler runs do not keep compounding bids lower and lower.
     """
     verify_internal_token(authorization, x_daily_optimizer_token)
+    return retune_existing_bids(payload)
+
+
+def _manual_bid_amount(value):
+    if type(value) not in (int, float):
+        raise ValueError("Expected numeric bid amounts")
+    if not math.isfinite(value) or value <= 0 or round(value, 2) != value:
+        raise ValueError("Expected positive bid amounts in cents")
+    return value
+
+
+def _apply_manual_bid(client, update, expected_bid, approved_bid):
+    from profit_guard import GuardBlocked, guarded_write
+
+    endpoint = '/sp/adGroups'
+    try:
+        result = guarded_write(
+            client, 'PUT', endpoint, {'adGroups': [update]},
+            lambda prepared: client._request_raw('PUT', endpoint, prepared),
+            approved_ad_group_bids=(expected_bid, approved_bid),
+        )
+    except GuardBlocked as exc:
+        return JSONResponse({'success': False, 'status': 'safety_hold', 'reason': str(exc)}, status_code=409)
+    except Exception:
+        return JSONResponse({'success': False, 'status': 'unconfirmed_bid_update'}, status_code=502)
+    try:
+        acknowledged = batch_outcome(result, 'adGroups', 1)['accepted'] == 1
+        groups = client.list_ad_groups(update['campaignId'])
+        matches = [group for group in groups if str(group.get('adGroupId')) == update['adGroupId']
+                   and str(group.get('campaignId')) == update['campaignId']]
+        verified = len(matches) == 1 and float(matches[0]['defaultBid']) == approved_bid
+    except Exception:
+        verified = acknowledged = False
+    success = acknowledged and verified
+    return JSONResponse({
+        'success': success, 'status': 'verified' if success else 'unconfirmed_bid_update',
+        'campaignId': update['campaignId'], 'adGroupId': update['adGroupId'],
+        'previousBid': expected_bid, 'approvedBid': approved_bid, 'readbackMatched': verified,
+    }, status_code=200 if success else 502)
+
+
+def retune_existing_bids(payload, *, scheduled_metrics=None):
+    """Retune using a scheduler-validated report snapshot when provided internally."""
     apply_live = live_requested(payload)
     reset_baseline = bool(payload.get("reset_baseline", False))
-    max_results = int(payload.get("max_results", 100))
-    max_results = max(1, min(max_results, 100))
+    scheduled = scheduled_metrics is not None
+    campaign_id_filter = str(payload.get("campaign_id") or "").strip()
+    ad_group_id_filter = str(payload.get("ad_group_id") or "").strip()
+    scoped = bool(ad_group_id_filter)
+    manual_live = apply_live and not scheduled
+    if (scoped and not campaign_id_filter) or (manual_live and (not scoped or reset_baseline)):
+        return JSONResponse({"error": True, "message": "Select one campaign and ad group for live retune without resetting baselines."}, status_code=422)
+    try:
+        max_results = max(1, min(int(payload.get("max_results", 25)), 100))
+        if manual_live:
+            expected_bid = _manual_bid_amount(payload.get("expected_current_bid"))
+            approved_bid = _manual_bid_amount(payload.get("approved_bid"))
+    except (TypeError, ValueError, OverflowError):
+        return JSONResponse({"error": True, "message": "Invalid result limit or bid amounts."}, status_code=422)
 
     try:
         client = AmazonAdsClient()
@@ -160,15 +216,27 @@ def api_retune_existing_bids(
 
         active_campaigns = {str(c["campaignId"]) for c in client.list_campaigns()
                             if str(c.get("state", "")).upper() == "ENABLED"}
-        ad_groups = [g for g in client.list_ad_groups()
-                     if str(g.get("campaignId")) in active_campaigns]
+        groups = client.list_ad_groups(campaign_id_filter) if campaign_id_filter else client.list_ad_groups()
+        ad_groups = [g for g in groups if str(g.get("campaignId")) in active_campaigns
+                     and (not campaign_id_filter or str(g.get("campaignId")) == campaign_id_filter)
+                     and (not scoped or (str(g.get("adGroupId")) == ad_group_id_filter
+                                         and str(g.get("state", "")).upper() == "ENABLED"))]
+        if scoped and len(ad_groups) != 1:
+            return JSONResponse({"error": True, "message": "Enabled campaign and ad group match not found."}, status_code=404)
+        if not scheduled:
+            ad_groups = ad_groups[:max_results]
         baseline = {} if reset_baseline else _load_baseline_bids()
 
-        _, campaign_metrics = server.optimizer_core._get_cached_dashboard_summary()
+        if scheduled_metrics is None:
+            _, campaign_metrics = server.optimizer_core._get_cached_dashboard_summary()
+            cache = server.optimizer_core._dash_summary_cache
+            metrics_fresh = 0 <= time.time() - cache.get("ts", 0) < server.optimizer_core._DASH_SUMMARY_TTL
+        else:
+            campaign_metrics = scheduled_metrics
+            metrics_fresh = True
         campaign_metrics = campaign_metrics or {}
-        cache = server.optimizer_core._dash_summary_cache
-        metrics_fresh = (0 <= time.time() - cache.get("ts", 0) < server.optimizer_core._DASH_SUMMARY_TTL)
-        if apply_live and (not campaign_metrics or not metrics_fresh):
+        if apply_live and (not campaign_metrics or not metrics_fresh
+                           or (manual_live and not campaign_metrics.get(campaign_id_filter))):
             return JSONResponse({
                 "error": True,
                 "message": "Live retuning blocked: ACOS campaign metrics cache is unavailable or stale.",
@@ -248,6 +316,33 @@ def api_retune_existing_bids(
                     update_row["campaignId"] = campaign_id
                 updates.append(update_row)
 
+        if scoped:
+            from profit_guard import bid_preflight
+
+            proposal = preview[0]
+            current = proposal['currentBid']
+            if not updates:
+                return JSONResponse({'success': not manual_live, 'status': 'no_change', 'dry_run': not manual_live, 'preview': preview},
+                                    status_code=409 if manual_live else 200)
+            update = updates[0]
+            check = bid_preflight(client, '/sp/adGroups', update)
+            prepared = check.get('prepared') or {}
+            eligible_bid = prepared.get('defaultBid')
+            proposal.update(
+                eligibleBid=eligible_bid,
+                economicCpcCap=check.get('economic_cpc_cap'),
+                configuredBidCap=check.get('configured_default_bid_cap'),
+                policyTargetAcos=check.get('policy_target_acos'),
+                acosCeiling=ACOS_CEILING,
+                eligibilityReason=check.get('reason') or check.get('ceiling_reason') or
+                ('guard_would_pause_ad_group' if prepared.get('state') == 'PAUSED' else None),
+            )
+            if not manual_live:
+                return JSONResponse({'success': True, 'dry_run': True, 'preview': preview})
+            if expected_bid != current or approved_bid != eligible_bid:
+                return JSONResponse({'success': False, 'status': 'approval_mismatch', 'preview': preview}, status_code=409)
+            return _apply_manual_bid(client, update, expected_bid, approved_bid)
+
         if apply_live:
             _save_baseline_bids(baseline)
 
@@ -290,7 +385,7 @@ def api_retune_existing_bids(
             "recommendation_errors": recommendation_errors,
             "sales_accelerator_multipliers": sales_multipliers,
             "reset_baseline": reset_baseline,
-            "preview": preview[:25],
+            "preview": preview[:max_results],
             "amazon_response": api_response,
         }, status_code=502 if failed else 200)
     except Exception as exc:

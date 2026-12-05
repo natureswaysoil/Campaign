@@ -28,6 +28,21 @@ def product(now):
             'inventory_at': now, 'daily_units': 2., 'velocity_at': now, 'lead_days': 7}
 
 
+def test_old_verified_costs_can_support_bids_with_fresh_market_data(product, now):
+    policy = Policy(daily_limit=75, costs_max_age_days=30)
+    product.update(updated_at=now - 90 * 86400, market_at=now)
+    rows = [{'clicks': 100, 'orders': 10, 'sales': 400}]
+    assert intelligence.cpc_ceiling(product, rows, policy, now)['max_cpc'] > 0
+
+    product['market_at'] = now - 3 * 86400
+    with pytest.raises(ValueError, match='stale_price_or_fees'):
+        intelligence.cpc_ceiling(product, rows, policy, now)
+
+    product['market_at'] = None
+    with pytest.raises(ValueError, match='stale_price_or_fees'):
+        intelligence.cpc_ceiling(product, rows, policy, now)
+
+
 def metric(now, **overrides):
     return {'grain': 'campaign', 'date': (datetime.fromtimestamp(now, ET).date() - timedelta(days=20)).isoformat(),
             'campaign_id': 'c', 'clicks': 100, 'orders': 10, 'sales': 400., 'spend': 20.,

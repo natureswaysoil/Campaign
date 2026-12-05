@@ -79,7 +79,7 @@ def product_economics(raw: Dict[str, Any]) -> Dict[str, Any]:
                         "economics_source": "product_costs", "fee_source": saved["fee_source"]}
             except ValueError:
                 return {"price": saved["price"], "gross_margin": 0., "break_even_acos": 0.,
-                        "profitable_acos": 0., "economics_source": "stale_costs"}
+                        "profitable_acos": 0., "economics_source": "economics_unavailable"}
     price_raw = _first(raw, "Price", "Amazon_Price", "Amazon Price", "Sale Price", "Selling Price")
     cogs_raw = _first(raw, "COGS", "Product_Cost", "Product Cost", "Cost_of_Goods", "Cost of Goods")
     fees_raw = _first(raw, "Amazon_Fees", "Amazon Fees", "FBA_Fees", "FBA Fees")

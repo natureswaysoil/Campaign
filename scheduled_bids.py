@@ -61,7 +61,7 @@ def retune_tick(payload, retune):
             phase = 'request'
             try:
                 now = time.time()
-                if (state.get('report_id') or now - state.get('ts', 0) >= core._DASH_SUMMARY_TTL
+                if (state.get('report_id') or not 0 <= now - state.get('ts', 0) < core._DASH_SUMMARY_TTL
                         or not state.get('per_campaign')):
                     client = core.AmazonAdsClient()
                     if not state.get('report_id'):
@@ -97,11 +97,10 @@ def retune_tick(payload, retune):
                     state.pop('report_id')
                     state.pop('requested_at', None)
                     store.save(state)
-                core._dash_summary_cache.update(summary=state['summary'], per_campaign=state['per_campaign'],
-                                                 ts=state['ts'], refreshing=False)
                 phase = 'apply'
-                response = retune(payload)
+                response = retune(payload, scheduled_metrics=state['per_campaign'])
                 result = json.loads(response.body)
+                retryable = result.get('retryable') is True
                 holds = Counter(
                     hold_category(row.get('reason'))
                     for key in ('ad_group_outcomes', 'keyword_dayparting')
@@ -122,7 +121,7 @@ def retune_tick(payload, retune):
                     counts = result.get('bid_outcomes') or {}
                     category = ('unconfirmed_bid_update' if counts.get('unconfirmed') else
                                 'rejected_bid_update' if counts.get('rejected') else
-                                'stale_metrics' if result.get('retryable') is True else 'retune_failed')
+                                'stale_metrics' if retryable else 'retune_failed')
                     result.update(success=False, status='execution_failure', diagnostic={
                         'phase': phase, 'category': category, 'retryable': category == 'stale_metrics',
                         'http_status': response.status_code})

@@ -73,7 +73,9 @@ def test_missing_recommendation_still_reduces_bad_campaign(monkeypatch):
     amazon.get_ad_group_bid_recommendation.return_value = {}
     amazon.put.return_value = {'adGroups': {'success': [{'adGroupId': '2'}]}}
     with patch.object(bids, 'AmazonAdsClient', return_value=amazon), patch.object(bids, '_load_baseline_bids', return_value={'2': 1.0}), patch.object(bids, '_sales_accelerator_bid_multipliers', return_value={}), patch.object(bids, 'get_budget_protection_mode', return_value='TAPER'), patch.object(core, '_get_cached_dashboard_summary', return_value=({}, {'1': {'spend': 50, 'sales': 0}})), patch.object(core, '_dash_summary_cache', {'ts': time.time()}), patch.object(bids, '_save_baseline_bids'), patch.object(bids, 'retune_keywords', return_value={'update_errors': 0}):
-        result = json.loads(bids.api_retune_existing_bids({'apply_live': True}, None, 'review').body)
+        result = json.loads(bids.retune_existing_bids(
+            {'apply_live': True}, scheduled_metrics={'1': {'spend': 50, 'sales': 0}}
+        ).body)
     assert result['updates_applied'] == 1
     assert amazon.put.call_args.args[1]['adGroups'][0]['defaultBid'] <= .45
 

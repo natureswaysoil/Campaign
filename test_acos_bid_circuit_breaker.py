@@ -45,7 +45,14 @@ def test_live_retune_fails_closed_without_acos_cache():
         patch.object(server_with_bids, "AmazonAdsClient", return_value=client),
         patch.object(server_with_bids.server.optimizer_core, "_get_cached_dashboard_summary", return_value=(None, {})),
     ):
-        response = server_with_bids.api_retune_existing_bids({"apply_live": True}, None, "secret-token")
+        client.list_campaigns.return_value = [{"campaignId": "c1", "state": "ENABLED"}]
+        client.list_ad_groups.return_value = [{
+            "campaignId": "c1", "adGroupId": "a1", "state": "ENABLED", "defaultBid": .20,
+        }]
+        response = server_with_bids.api_retune_existing_bids({
+            "apply_live": True, "campaign_id": "c1", "ad_group_id": "a1",
+            "expected_current_bid": .20, "approved_bid": .19,
+        }, None, "secret-token")
     payload = json.loads(response.body)
     assert response.status_code == 503
     assert payload["retryable"] is True

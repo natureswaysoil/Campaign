@@ -849,15 +849,14 @@ def api_dashboard_data(authorization: Optional[str] = Header(default=None), x_da
     try:
         client = AmazonAdsClient()
         all_campaigns = client.list_campaigns()
-        active_campaigns = [
+        visible_campaigns = [
             campaign for campaign in all_campaigns
-            if str(campaign.get("state") or "").upper() == "ENABLED"
+            if str(campaign.get("state") or "").upper() in {"ENABLED", "PAUSED"}
         ]
+        active_count = sum(str(c.get("state") or "").upper() == "ENABLED" for c in visible_campaigns)
 
-        from dashboard_bids import enrich_campaign_bids
-        enrich_campaign_bids(client, active_campaigns)
         summary, per_campaign = _get_cached_dashboard_summary()
-        for c in active_campaigns:
+        for c in visible_campaigns:
             cid = str(c.get("campaignId") or c.get("campaign_id") or "")
             m = per_campaign.get(cid)
             if m:
@@ -876,13 +875,13 @@ def api_dashboard_data(authorization: Optional[str] = Header(default=None), x_da
 
         return JSONResponse({
             "success": True,
-            "active_only": True,
-            "campaign_count": len(active_campaigns),
-            "active_campaign_count": len(active_campaigns),
+            "active_only": False,
+            "campaign_count": len(visible_campaigns),
+            "active_campaign_count": active_count,
             "total_campaign_count": len(all_campaigns),
             "paused_campaign_count": sum(1 for c in all_campaigns if str(c.get("state") or "").upper() == "PAUSED"),
             "archived_campaign_count": sum(1 for c in all_campaigns if str(c.get("state") or "").upper() == "ARCHIVED"),
-            "campaigns": active_campaigns,
+            "campaigns": visible_campaigns,
             "summary": summary or {"spend": 0, "sales": 0, "acos": None, "clicks": 0, "orders": 0},
             "bid_mode": bid_mode,
             "budget_protection": budget_protection,
@@ -891,6 +890,15 @@ def api_dashboard_data(authorization: Optional[str] = Header(default=None), x_da
         })
     except Exception as exc:
         return JSONResponse({"error": True, "message": str(exc)}, status_code=500)
+
+
+@app.get("/api/dashboard-campaign-bids/{campaign_id}")
+def api_dashboard_campaign_bids(campaign_id: str):
+    from dashboard_bids import enrich_campaign_bids
+
+    campaign = {"campaignId": campaign_id}
+    enrich_campaign_bids(AmazonAdsClient(), [campaign], campaign_id=campaign_id)
+    return campaign
 
 
 @app.post("/api/run-optimizer")

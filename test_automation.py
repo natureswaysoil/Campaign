@@ -175,8 +175,9 @@ def test_scheduled_metrics_request_poll_apply():
         assert scheduled_bids.retune_tick({'apply_live': True}, retune).status_code == 202
         retune.assert_not_called()
         assert scheduled_bids.retune_tick({'apply_live': True}, retune).status_code == 200
-        retune.assert_called_once()
+        retune.assert_called_once_with({'apply_live': True}, scheduled_metrics=state.data['per_campaign'])
         assert state.data['per_campaign']['c1']['sales'] == 100
+        assert scheduled_bids.core._dash_summary_cache == {}
         assert state.data['last_report_loaded_at'] == state.data['ts']
 
 
@@ -268,23 +269,44 @@ def test_monitor_shows_only_allowlisted_bid_hold_counts():
     }
 
 
-def test_bid_apply_failure_records_sanitized_outcome():
+@pytest.mark.parametrize('retryable,status,category', [
+    (False, 500, 'retune_failed'),
+    (True, 503, 'stale_metrics'),
+])
+def test_bid_apply_failure_records_sanitized_outcome(retryable, status, category):
     state = MemoryState()
     state.data = {'summary': {}, 'per_campaign': {'1': {}}, 'ts': scheduled_bids.time.time()}
     retune = MagicMock(return_value=JSONResponse({
-        'error': True, 'message': 'private vendor response',
-    }, status_code=500))
+        'error': True, 'message': 'private vendor response', 'retryable': retryable,
+    }, status_code=status))
     with patch.object(scheduled_bids, 'GCSState', return_value=state), patch.object(
         scheduled_bids.core, '_dash_summary_cache', {}
     ):
         response = scheduled_bids.retune_tick({'apply_live': True}, retune)
-    assert response.status_code == 500
+    assert response.status_code == status
     result = state.data['last_result']
     assert result['diagnostic'] == {
-        'phase': 'apply', 'category': 'retune_failed', 'retryable': False, 'http_status': 500,
+        'phase': 'apply', 'category': category, 'retryable': retryable, 'http_status': status,
     }
     assert b'private' not in response.body
     assert 'message' not in result
+
+
+def test_bid_tick_requests_fresh_report_at_exact_cache_cutoff():
+    state = MemoryState()
+    now = scheduled_bids.time.time()
+    state.data = {'summary': {}, 'per_campaign': {'1': {}},
+                  'ts': now - scheduled_bids.core._DASH_SUMMARY_TTL}
+    amazon = MagicMock()
+    amazon.request_report.return_value = 'replacement'
+    retune = MagicMock()
+    with patch.object(scheduled_bids, 'GCSState', return_value=state), patch.object(
+        scheduled_bids.core, 'AmazonAdsClient', return_value=amazon
+    ), patch.object(scheduled_bids.time, 'time', return_value=now):
+        response = scheduled_bids.retune_tick({'apply_live': True}, retune)
+    assert response.status_code == 202
+    assert state.data['report_id'] == 'replacement'
+    retune.assert_not_called()
 
 
 @pytest.mark.parametrize('name', ['harvest', 'bids'])
