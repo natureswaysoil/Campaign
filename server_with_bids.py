@@ -148,6 +148,11 @@ def api_retune_existing_bids(
     scheduler runs do not keep compounding bids lower and lower.
     """
     verify_internal_token(authorization, x_daily_optimizer_token)
+    return retune_existing_bids(payload)
+
+
+def retune_existing_bids(payload, *, scheduled_metrics=None):
+    """Retune using a scheduler-validated report snapshot when provided internally."""
     apply_live = live_requested(payload)
     reset_baseline = bool(payload.get("reset_baseline", False))
     max_results = int(payload.get("max_results", 100))
@@ -164,10 +169,14 @@ def api_retune_existing_bids(
                      if str(g.get("campaignId")) in active_campaigns]
         baseline = {} if reset_baseline else _load_baseline_bids()
 
-        _, campaign_metrics = server.optimizer_core._get_cached_dashboard_summary()
+        if scheduled_metrics is None:
+            _, campaign_metrics = server.optimizer_core._get_cached_dashboard_summary()
+            cache = server.optimizer_core._dash_summary_cache
+            metrics_fresh = 0 <= time.time() - cache.get("ts", 0) < server.optimizer_core._DASH_SUMMARY_TTL
+        else:
+            campaign_metrics = scheduled_metrics
+            metrics_fresh = True
         campaign_metrics = campaign_metrics or {}
-        cache = server.optimizer_core._dash_summary_cache
-        metrics_fresh = (0 <= time.time() - cache.get("ts", 0) < server.optimizer_core._DASH_SUMMARY_TTL)
         if apply_live and (not campaign_metrics or not metrics_fresh):
             return JSONResponse({
                 "error": True,

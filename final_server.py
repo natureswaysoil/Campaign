@@ -313,8 +313,7 @@ def api_automation_retune_tick(payload: Dict[str, Any] = Body(default={}),
         x_daily_optimizer_token: Optional[str] = Header(default=None)):
     verify_internal_token(authorization, x_daily_optimizer_token)
     from scheduled_bids import retune_tick
-    return retune_tick(payload, lambda body: server_with_bids.api_retune_existing_bids(
-        body, authorization, x_daily_optimizer_token))
+    return retune_tick(payload, server_with_bids.retune_existing_bids)
 
 
 
