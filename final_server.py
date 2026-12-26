@@ -3,6 +3,8 @@
 Imports the extended server and adds the missing campaign pause/resume endpoint
 used by the dashboard Pause and Resume buttons.
 """
+import json
+
 from safety import live_requested
 from amazon_results import batch_outcome, create_keywords_verified
 from typing import Any, Dict, Optional
@@ -129,7 +131,7 @@ def harvest_report_rows(payload, client, rows, report_id, start_date, end_date):
                 _, _, protected_bid = extended_server.choose_budget_protected_bid({}, fallback_bid)
                 exact_bid = round(protected_bid, 2)
                 keyword_rows = extended_server.base._exact_keyword_rows(selected, exact_id, exact_ad_group_id, exact_bid)
-                outcome = create_keywords_verified(client, keyword_rows) if apply_live else {
+                outcome = create_keywords_verified(client, keyword_rows, normal_bid=fallback_bid) if apply_live else {
                     "accepted": 0, "failed": 0, "success": True, "errors": []}
                 created = outcome["accepted"]
                 results.append({

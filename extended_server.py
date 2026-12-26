@@ -264,7 +264,7 @@ DASHBOARD_PATCH_JS = r"""
 
       var approve = document.createElement('button');
       approve.className = 'btn btn-primary';
-      approve.textContent = 'Approve $7/day test';
+      approve.textContent = 'Approve test (up to $7/day)';
       approve.onclick = function(){
         approve.disabled = true;
         apiJson('/api/opportunities/approve', {key: item.key, apply_live: true})
@@ -605,7 +605,7 @@ def api_harvest_discovery_winners(
                 break
 
         keyword_rows = base._exact_keyword_rows(selected_terms, exact_campaign_id, exact_ad_group_id, exact_bid)
-        outcome = create_keywords_verified(client, keyword_rows) if apply_live else {
+        outcome = create_keywords_verified(client, keyword_rows, normal_bid=fallback_bid) if apply_live else {
             "accepted": 0, "failed": 0, "success": True, "errors": []}
         created = outcome["accepted"]
 

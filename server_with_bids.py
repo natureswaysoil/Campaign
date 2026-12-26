@@ -6,6 +6,7 @@ routes are registered, then adds the live bid-retune route that server.py expect
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import time
@@ -14,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from safety import live_requested
 from automation_store import GCSState
 from keyword_dayparting import retune_keywords
+from profit_guard import apply_isolated_bids, recovery_bid
 from amazon_results import batch_outcome
 from typing import Any, Dict, Optional
 
@@ -26,6 +28,7 @@ from optimize_campaigns import AmazonAdsClient, verify_internal_token
 from budget_dayparting import budget_protection_status, get_budget_protection_mode
 
 
+logger = logging.getLogger(__name__)
 BASELINE_BIDS_FILE = Path(os.getenv("DAYPARTING_BASELINE_BIDS_FILE", "/tmp/dayparting_baseline_bids.json"))
 from optimizer_settings import bid_settings
 _SETTINGS = bid_settings()
@@ -117,6 +120,34 @@ def _sales_accelerator_bid_multipliers() -> Dict[str, float]:
         }
     except Exception:
         return {}
+
+
+def _daypart_restore_records() -> Dict[str, Any]:
+    """Pre-night bids recorded by the write guard; without them bids simply stay lower."""
+    if not os.getenv("AUTOMATION_STATE_BUCKET"):
+        return {}
+    try:
+        records = GCSState("profit-write-guard").read().get("daypart_restore", {})
+        return records if isinstance(records, dict) else {}
+    except Exception as exc:
+        logger.warning("Night bid records unavailable: %s", type(exc).__name__)
+        return {}
+
+
+def _recover_legacy_bids(client, ad_groups, baseline, recommendations, mode) -> None:
+    """Optional repair: a failure here must never stop normal retuning."""
+    if not os.getenv("AUTOMATION_STATE_BUCKET"):
+        return
+    import legacy_bid_recovery as legacy
+    from optimize_campaigns import load_products, normalized_product
+    try:
+        legacy.run_once(client, ad_groups, baseline, recommendations,
+                        lambda: [normalized_product(row) for row in load_products()],
+                        server._sanitize_name, _target_bid_from_baseline)
+        if mode == "PRIME":
+            legacy.raise_pending_targets(client)
+    except Exception as exc:
+        logger.warning("Legacy bid recovery deferred: %s", type(exc).__name__)
 
 
 def _amazon_update_outcome(response: Dict[str, Any], submitted: int) -> tuple[int, int]:
@@ -246,6 +277,8 @@ def retune_existing_bids(payload, *, scheduled_metrics=None):
         recommendations: Dict[str, Dict[str, Any]] = {}
         recommendation_errors = 0
         sales_multipliers = _sales_accelerator_bid_multipliers()
+        # Manual single-ad-group approvals keep comparing against the live bid only.
+        restore_records = {} if scoped else _daypart_restore_records()
 
         def fetch_recommendation(ad_group: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             ad_group_id = str(ad_group.get("adGroupId") or "")
@@ -261,6 +294,10 @@ def retune_existing_bids(payload, *, scheduled_metrics=None):
                 except Exception:
                     recommendation_errors += 1
 
+        if apply_live and scheduled:
+            _recover_legacy_bids(client, ad_groups, baseline, recommendations, mode)
+            restore_records = _daypart_restore_records()
+
         preview = []
         updates = []
         for ad_group in ad_groups:
@@ -268,8 +305,10 @@ def retune_existing_bids(payload, *, scheduled_metrics=None):
             if not ad_group_id:
                 continue
             current_bid = float(ad_group.get("defaultBid") or payload.get("fallback_bid", 0.75))
+            # May rise back to the pre-night bid; never above it without evidence.
+            recovery = recovery_bid(restore_records, "/sp/adGroups", ad_group_id, current_bid)
             if reset_baseline or ad_group_id not in baseline:
-                baseline[ad_group_id] = current_bid
+                baseline[ad_group_id] = recovery
             recommendation = recommendations.get(ad_group_id, {})
             suggested_bid = float(recommendation.get("suggested") or 0.0)
             base_bid = suggested_bid or float(baseline.get(ad_group_id) or current_bid)
@@ -283,10 +322,10 @@ def retune_existing_bids(payload, *, scheduled_metrics=None):
                 daypart_bid = _clamp_bid(competitive_bid)
                 bid_source = "amazon_recommended_range_high"
             new_bid, circuit_breaker_active, adjustment_reason = _acos_protected_bid(
-                daypart_bid, base_bid, metrics, current_bid=current_bid
+                daypart_bid, base_bid, metrics, current_bid=recovery
             )
             if not metrics or not metrics_fresh:
-                new_bid = min(new_bid, current_bid)
+                new_bid = min(new_bid, recovery)
                 adjustment_reason = "missing_or_stale_metrics_no_increase"
             spend = float(metrics.get("spend") or 0.0)
             sales = float(metrics.get("sales") or 0.0)
@@ -355,18 +394,18 @@ def retune_existing_bids(payload, *, scheduled_metrics=None):
             _target_bid_from_baseline,
             _acos_protected_bid,
             campaign_multipliers=sales_multipliers,
+            restore_records=restore_records,
         )
-        from profit_guard import apply_isolated_bids
-        group_result = apply_isolated_bids(client, '/sp/adGroups', updates, apply_live=apply_live)
+        group_result = apply_isolated_bids(client, '/sp/adGroups', updates, apply_live=apply_live, daypart=mode)
         applied_count = group_result['accepted']
         update_error_count = group_result['failed']
-        counts = {name: group_result[name] + keyword_result.get(name, 0)
-                  for name in ('blocked', 'accepted', 'rejected', 'unconfirmed')}
-        failed = counts['rejected'] + counts['unconfirmed']
+        counts = {name: group_result.get(name, 0) + keyword_result.get(name, 0)
+                  for name in ('blocked', 'accepted', 'rejected', 'unconfirmed', 'busy')}
+        failed = counts['rejected'] + counts['unconfirmed'] + counts['busy']
         api_response = {}
         return JSONResponse({
             "success": not failed,
-            "status": "execution_failure" if failed else "safety_hold" if counts['blocked'] else "completed",
+            "status": "execution_failure" if counts["rejected"] or counts["unconfirmed"] else "lock_busy" if failed else "safety_hold" if counts['blocked'] else "completed",
             "bid_outcomes": counts,
             "ad_group_outcomes": group_result,
             "keyword_dayparting": keyword_result,

@@ -245,3 +245,20 @@ Changed SKU identity requires individual dashboard confirmation.
 
 Offline checks use the explicit safety workflow test list. `test_creds.py` is a
 legacy live credential probe and is deliberately excluded from this validation.
+
+## Recovering from scheduled night cuts
+Before dayparting lowers an ad-group or keyword bid for TAPER/PROTECT hours, the
+write guard saves the pre-night bid (`daypart_restore` in `profit-write-guard.json`).
+Daytime retuning may return to that bid, and no higher, when the only missing input
+is mature conversion evidence. Stale prices, fees, inventory or spend, lost margin,
+no stock and account limits still block it; recovery resumes once they clear.
+Any other bid change made after the cut cancels the saved value.
+Entities created at a night bid by harvesting or opportunity tests save their
+undiscounted bid the same way.
+
+`legacy_bid_recovery.py` runs once on the first live bid tick after deployment. It
+finds bids still sitting at a scheduled night level (and keywords whose night bid
+was saved as normal) and records their normal bid as a recovery ceiling. Every
+increase still passes the rules above. `legacy-bid-recovery.json` lists the bids it
+matched with their previous values. New ASIN targets start at the normal bid
+because dayparting does not manage targets.

@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi.responses import JSONResponse
+from requests import HTTPError
 
 from amazon_results import batch_outcome, create_keywords_verified
 from automation_store import GCSState, StateBusy
@@ -27,6 +28,9 @@ from optimize_campaigns import (
     normalized_product,
     parse_report_json_bytes,
 )
+from launch_preflight import launch_preflight
+from profit_guard import GuardBlocked, creating_with_normal_bid
+from profit_intelligence import Policy
 from safety import live_requested
 from scheduled_harvest import eastern_day
 import server as launch_server
@@ -47,6 +51,10 @@ APPROVAL_MIN_CVR = float(os.getenv("OPPORTUNITY_APPROVAL_MIN_CVR", "0.05"))
 TEST_DAILY_BUDGET = float(os.getenv("OPPORTUNITY_TEST_DAILY_BUDGET", "7.00"))
 MAX_TEST_DAILY_BUDGET = float(os.getenv("OPPORTUNITY_MAX_TEST_DAILY_BUDGET", "25.00"))
 MAX_AUTO_LAUNCHES_PER_DAY = int(os.getenv("OPPORTUNITY_MAX_AUTO_LAUNCHES_PER_DAY", "3"))
+# Holds such as a stale spend feed often clear within minutes, so keep retrying
+# one report for a while, then finish the day instead of blocking the next report.
+LAUNCH_RETRY_SECONDS = 3 * 3600
+REPORT_MAX_AGE_SECONDS = 12 * 3600
 # ASINs are 10 alphanumeric characters. Requiring at least one digit avoids
 # classifying ordinary 10-letter search terms as product identifiers.
 ASIN_RE = re.compile(r"^(?=[A-Z0-9]{10}$)(?=.*\d)[A-Z0-9]{10}$", re.I)
@@ -295,6 +303,32 @@ def _existing_opportunity_campaign(
     return None
 
 
+def _allowed_test_budget(requested: float, asin: str) -> float:
+    """Shrink a test to the exploration budget that the write guard will accept."""
+    saved = GCSState("profit-policy").read().get("policy")
+    if not saved:
+        raise GuardBlocked("Profit policy required")
+    policy = Policy.model_validate(saved)
+    if asin in policy.product_exploration:
+        return min(requested, policy.product_exploration[asin].daily_budget)
+    if policy.exploration_cvr > 0:
+        return min(requested, policy.exploration_daily_budget)
+    return requested
+
+
+def _preflight_test(client, item, existing, daily_budget: float, bid: float) -> Tuple[float, float]:
+    """Check every launch rule before creating anything in Amazon."""
+    asin = str(item.get("asin") or "")
+    plan = {"type": "OPPORTUNITY", "budget": _allowed_test_budget(daily_budget, asin), "bid": bid}
+    resume = {"OPPORTUNITY": str(existing.get("campaignId") or "")} if existing else None
+    try:
+        checked = launch_preflight(client, asin=asin, sku=str(item.get("sku") or ""),
+                                   plans=[plan], resume=resume)["plans"][0]
+    except ValueError as exc:
+        raise GuardBlocked(str(exc)) from exc
+    return checked["budget"], checked["bid"]
+
+
 def launch_opportunity(
     client: AmazonAdsClient,
     item: Dict[str, Any],
@@ -343,14 +377,34 @@ def launch_opportunity(
                     "bid": bid,
                 }
 
+    normal_bid = float(item.get("suggested_bid") or DEFAULT_FALLBACK_BID)
+    requested_budget = daily_budget
+    if not existing or str(existing.get("state") or "").upper() != "ENABLED":
+        daily_budget, normal_cap = _preflight_test(client, item, existing, daily_budget, max(bid, normal_bid))
+        bid = min(bid, normal_cap)
+        target_bid = min(normal_bid, normal_cap)
+    else:
+        target_bid = normal_bid
+
     if existing:
         campaign_id = str(existing.get("campaignId") or "")
+        saved_budget = (existing.get("budget") or {}).get("budget")
+        if (str(existing.get("state") or "").upper() == "PAUSED"
+                and saved_budget is not None and float(saved_budget) > daily_budget):
+            # Left over from an earlier attempt that asked for more than the limit.
+            outcome = batch_outcome(client.put("/sp/campaigns", {"campaigns": [{
+                "campaignId": campaign_id,
+                "budget": {"budget": daily_budget, "budgetType": "DAILY"},
+            }]}), "campaigns", 1)
+            if not outcome["success"]:
+                raise RuntimeError(f"Test budget reduction was not acknowledged by Amazon: {outcome}")
         groups = client.list_ad_groups(campaign_id)
         ad_group_id = str(groups[0].get("adGroupId") or "") if groups else ""
         if not ad_group_id:
-            ad_group_id = launch_server._create_ad_group(
-                client, campaign_id, "Opportunity Test", bid
-            )
+            with creating_with_normal_bid(client, normal_bid):
+                ad_group_id = launch_server._create_ad_group(
+                    client, campaign_id, "Opportunity Test", bid
+                )
         launch_server._ensure_product_ad(
             client, campaign_id, ad_group_id, item.get("sku") or "", item.get("asin") or ""
         )
@@ -358,9 +412,10 @@ def launch_opportunity(
         campaign_id = launch_server._create_campaign(
             client, campaign_name, "MANUAL", daily_budget, start_date
         )
-        ad_group_id = launch_server._create_ad_group(
-            client, campaign_id, "Opportunity Test", bid
-        )
+        with creating_with_normal_bid(client, normal_bid):
+            ad_group_id = launch_server._create_ad_group(
+                client, campaign_id, "Opportunity Test", bid
+            )
         launch_server._create_product_ad(
             client, campaign_id, ad_group_id, item.get("sku") or "", item.get("asin") or ""
         )
@@ -387,7 +442,8 @@ def launch_opportunity(
                 "errors": [], "unconfirmed": 0, "success": True,
             }
         else:
-            row = _target_row(item["target"], campaign_id, ad_group_id, bid)
+            # Dayparting never revisits ASIN targets, so they start at the normal bid.
+            row = _target_row(item["target"], campaign_id, ad_group_id, target_bid)
             response = client.create_targets([row])
             target_result = batch_outcome(response, "targetingClauses", 1)
             if not target_result["success"]:
@@ -411,7 +467,7 @@ def launch_opportunity(
             row = launch_server._exact_keyword_rows(
                 [item["target"]], campaign_id, ad_group_id, bid
             )
-            target_result = create_keywords_verified(client, row)
+            target_result = create_keywords_verified(client, row, normal_bid=normal_bid)
             if not target_result["success"]:
                 raise RuntimeError(f"Opportunity exact keyword was not acknowledged by Amazon: {target_result}")
 
@@ -425,7 +481,8 @@ def launch_opportunity(
         "target_type": item["target_type"],
         "target": item["target"],
         "daily_budget": daily_budget,
-        "bid": bid,
+        "requested_daily_budget": requested_budget,
+        "bid": target_bid if item["target_type"] == "ASIN" else bid,
         "target_result": target_result,
     }
 
@@ -455,6 +512,8 @@ def process_opportunities(
     approvals = state.setdefault("approvals", {})
     rejected = state.setdefault("rejected", {})
     ignored = 0
+    failed: List[str] = []
+    held: List[str] = []
     auto_results = []
     today_key = eastern_day().isoformat()
     daily_counts = state.setdefault("auto_launch_counts", {})
@@ -480,9 +539,11 @@ def process_opportunities(
                     daily_counts[today_key] = auto_count
                     if persist_state:
                         persist_state(state)
+                    is_hold = isinstance(exc, GuardBlocked)
+                    (held if is_hold else failed).append(key)
                     approvals[key] = {
                         **item,
-                        "reason": "auto_launch_failed",
+                        "reason": "auto_launch_held" if is_hold else "auto_launch_failed",
                         "launch_error": str(exc),
                         "queued_at": time.time(),
                     }
@@ -492,6 +553,7 @@ def process_opportunities(
                     daily_counts[today_key] = auto_count
                     if persist_state:
                         persist_state(state)
+                    failed.append(key)
                     approvals[key] = {**item, "reason": "auto_launch_failed", "launch_result": result}
                     continue
                 launched[key] = {
@@ -516,7 +578,10 @@ def process_opportunities(
             ignored += 1
 
     return {
-        "success": not any(x.get("reason") == "auto_launch_failed" for x in approvals.values()),
+        # Only this run counts; queued items from earlier days must not fail it.
+        "success": not failed,
+        "launches_failed": failed,
+        "launches_held": held,
         "live": live,
         "evaluated": len(evaluated),
         "auto_launch_candidates": sum(1 for x in evaluated if x["decision"] == "AUTO_LAUNCH"),
@@ -570,6 +635,15 @@ def opportunity_tick(payload: Dict[str, Any]) -> JSONResponse:
 
             client = AmazonAdsClient()
             pending = state.get("pending")
+
+            def discard_report(reason):
+                state["last_failure"] = {"report_id": pending["report_id"], "status": reason}
+                state.pop("pending", None)
+                store.save(state)
+
+            if pending and time.time() - float(pending.get("requested_at") or 0) > REPORT_MAX_AGE_SECONDS:
+                discard_report("EXPIRED")
+                pending = None
             if not pending:
                 body = _build_search_term_report_body(14)
                 report_id = client.request_report(body)
@@ -586,14 +660,17 @@ def opportunity_tick(payload: Dict[str, Any]) -> JSONResponse:
                     status_code=202,
                 )
 
-            report = client.get(
-                "/reporting/reports/" + pending["report_id"], accept="application/json"
-            )
+            try:
+                report = client.get(
+                    "/reporting/reports/" + pending["report_id"], accept="application/json"
+                )
+            except HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in {404, 410}:
+                    discard_report("UNAVAILABLE")
+                raise
             phase = str(report.get("status") or "").upper()
             if phase in {"FAILED", "FAILURE", "CANCELLED"}:
-                state["last_failure"] = {"report_id": pending["report_id"], "status": phase}
-                state.pop("pending", None)
-                store.save(state)
+                discard_report(phase)
                 return JSONResponse({"success": False, "status": phase}, status_code=502)
             if phase not in {"COMPLETED", "SUCCESS"}:
                 return JSONResponse(
@@ -602,15 +679,26 @@ def opportunity_tick(payload: Dict[str, Any]) -> JSONResponse:
             url = report.get("url") or report.get("location")
             if not url:
                 raise RuntimeError("Completed opportunity report has no download URL")
-            rows = parse_report_json_bytes(client.download_binary(url))
+            try:
+                content = client.download_binary(url)
+            except HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in {401, 403, 404, 410}:
+                    discard_report("DOWNLOAD_UNAVAILABLE")
+                raise
+            rows = parse_report_json_bytes(content)
+            first_applied = pending.setdefault("first_applied_at", time.time())
             result = process_opportunities(rows, client, state, live=True, persist_state=store.save)
             state["last_result"] = result
             state["last_run_at"] = time.time()
-            if result["success"]:
+            unresolved = bool(result["launches_failed"] or result["launches_held"])
+            retrying = unresolved and time.time() - first_applied < LAUNCH_RETRY_SECONDS
+            result["status"] = "launch_retry_pending" if retrying else "completed"
+            if not retrying:
+                # Anything unresolved stays in the approval queue for review.
                 state["completed_day"] = pending["day"]
                 state.pop("pending", None)
             store.save(state)
-            return JSONResponse(result, status_code=200 if result["success"] else 502)
+            return JSONResponse(result, status_code=502 if not result["success"] else 202 if retrying else 200)
     except StateBusy as exc:
         return JSONResponse({"success": False, "message": str(exc)}, status_code=409)
     except Exception as exc:

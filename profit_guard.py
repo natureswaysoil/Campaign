@@ -7,13 +7,21 @@ can exceed it. Spend surveillance pauses campaigns with a configurable buffer.
 """
 from __future__ import annotations
 import copy
+import logging
 import math
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from uuid import uuid4
 
-from automation_store import GCSState
-from profit_intelligence import (ET, Policy, cpc_ceiling, mature_rows, learned_multiplier, pacing, totals, economics)
+from automation_store import GCSState, StateBusy, wait_locked
+from profit_intelligence import (ET, Policy, cpc_ceiling, mature_rows, learned_multiplier, pacing, totals, economics,
+                                 inventory_factor)
+
+logger = logging.getLogger(__name__)
+LOCK_WAIT_SECONDS = 45
+NIGHT_MODES = ('TAPER', 'PROTECT')
+DAYPART_MODES = ('PRIME',) + NIGHT_MODES
 
 ENDPOINTS = {'/sp/campaigns': ('campaigns', 'campaignId'),
              '/sp/adGroups': ('adGroups', 'adGroupId'),
@@ -24,6 +32,65 @@ ENDPOINTS = {'/sp/campaigns': ('campaigns', 'campaignId'),
 
 class GuardBlocked(RuntimeError):
     pass
+
+
+def recovery_bid(records, endpoint, entity_id, current):
+    """Bid held before the scheduled night cut, or the current bid if none applies.
+
+    A record only counts while the entity still has a bid that dayparting itself
+    requested. Any other change (owner, Amazon console, protective control)
+    supersedes it, so those changes are never undone.
+    """
+    record = records.get(f'{endpoint}:{entity_id}') if isinstance(records, dict) else None
+    if isinstance(record, dict) and round(float(current), 2) in record.get('night', []):
+        return max(float(current), float(record['day']))
+    return float(current)
+
+
+@contextmanager
+def creating_with_normal_bid(client, normal_bid):
+    """Tell the guard the undiscounted bid of entities created during night hours."""
+    previous = getattr(client, 'profit_normal_bid', None)
+    client.profit_normal_bid = normal_bid
+    try:
+        yield
+    finally:
+        client.profit_normal_bid = previous
+
+
+def record_night_cuts(records, guard, endpoint, rows):
+    """Remember pre-night bids before Amazon receives the reductions."""
+    _, id_key = ENDPOINTS[endpoint]
+    bid_key = 'defaultBid' if endpoint == '/sp/adGroups' else 'bid'
+    for row in rows:
+        old = guard.old_entity(endpoint, row, 'PUT').get(bid_key)
+        if bid_key not in row or old is None:
+            continue
+        key, old, new = f'{endpoint}:{row[id_key]}', round(float(old), 2), round(float(row[bid_key]), 2)
+        record = records.get(key) or {}
+        continuing = old in record.get('night', [])
+        if not continuing and new >= old:
+            continue
+        # Attempts are kept because an ambiguous write may or may not have landed.
+        records[key] = {'day': record['day'] if continuing else old, 'at': guard.now,
+                        'night': ((record['night'] if continuing else []) + [new])[-8:]}
+
+
+def record_created_bids(records, endpoint, rows, response, normal_bid, now):
+    key, id_key = ENDPOINTS[endpoint]
+    bid_key = 'defaultBid' if endpoint == '/sp/adGroups' else 'bid'
+    added = False
+    for position, item in enumerate(response.get(key, {}).get('success', [])):
+        nested = item.get(key[:-1]) or {}
+        entity_id = item.get(id_key) or nested.get(id_key)
+        index = item.get('index', position)
+        if not entity_id or not 0 <= index < len(rows):
+            continue
+        bid = round(float(rows[index].get(bid_key) or 0), 2)
+        if 0 < bid < normal_bid:
+            records[f'{endpoint}:{entity_id}'] = {'day': round(normal_bid, 2), 'night': [bid], 'at': now}
+            added = True
+    return added
 
 
 def resolve_launch_product(products, asin, sku):
@@ -71,6 +138,7 @@ class Guard:
         self.ads, self.entities = {}, {}
         self.reservations = {}
         self.adjustments = []
+        self.daypart = None
 
     def campaign_products(self, cid):
         if cid not in self.ads:
@@ -205,6 +273,27 @@ class Guard:
                     if amount(entity['bid']) * factor > self.ceiling(cid, entity) + 1e-8:
                         raise GuardBlocked('Reduce explicit bids before activating/increasing placement')
 
+    def restore_allowance(self, endpoint, row, current, cid, campaign, reason):
+        """Undo a scheduled night cut when only conversion evidence is missing.
+
+        Never exceeds the pre-night bid. Stale feeds, lost margin, no stock,
+        account limits and unsupported Amazon bidding still block the increase.
+        """
+        if self.daypart not in DAYPART_MODES or reason != 'insufficient_mature_conversion_data':
+            return None
+        _, id_key = ENDPOINTS[endpoint]
+        day = recovery_bid(self.ledger.get('daypart_restore'), endpoint, row[id_key], current)
+        if day <= current:
+            return None
+        try:
+            for product in self.campaign_products(cid):
+                if economics(product, self.policy, self.now)['target_acos'] <= 0:
+                    return None
+                day = min(day, day * inventory_factor(product, self.policy, self.now)[0])
+        except ValueError:
+            return None
+        return min(day, self.policy.max_cpc / self.effective_factor(campaign))
+
     def prepare(self, method, endpoint, body):
         key, id_key = ENDPOINTS[endpoint]
         result = copy.deepcopy(body)
@@ -252,10 +341,21 @@ class Guard:
                 cap = self.ceiling(cid, merged)
                 factor = self.effective_factor(campaign)
                 cap /= factor
-            except GuardBlocked:
+            except GuardBlocked as exc:
                 safe_fields = {'campaignId', 'adGroupId', id_key, bid_key}
                 if method == 'PUT' and not activation and set(row) <= safe_fields and 0 < wanted <= current:
                     continue  # Reductions remain available on stale/missing data.
+                if method == 'PUT' and not activation and set(row) <= safe_fields:
+                    allowance = self.restore_allowance(endpoint, row, current, cid, campaign, str(exc))
+                    if allowance is not None:
+                        self.account_room(cid, budget(campaign))  # Fresh spend, stop and envelope.
+                        if self.policy.pacing_enabled:
+                            wanted *= pacing(self.data, self.policy, self.now)['multiplier']
+                        restored = math.floor(min(wanted, allowance) * 100 + 1e-9) / 100
+                        if restored > current:
+                            row[bid_key] = restored
+                            self.adjustments.append({'id': str(row[id_key]), 'reason': 'night_cut_restored', 'bid': restored})
+                            continue
                 raise
             pace = pacing(self.data, self.policy, self.now)
             if pace['stop'] or cap < self.policy.min_cpc:
@@ -290,11 +390,12 @@ def guarded_write(client, method, endpoint, body, send, *, approved_ad_group_bid
     if approved_ad_group_bids is None and restrictive_only(method, rows):
         return send(body)
     store = GCSState('profit-write-guard')
-    with store.locked() as ledger:
+    with wait_locked(store, LOCK_WAIT_SECONDS) as ledger:
         data = GCSState('profit-data').read()
         raw_policy = GCSState('profit-policy').read().get('policy')
         policy = Policy.model_validate(raw_policy) if raw_policy else None
         guard = Guard(client, data, policy, ledger, time.time())
+        guard.daypart = getattr(client, 'profit_daypart_mode', None)
         if approved_ad_group_bids is not None:
             expected_bid, approved_bid = approved_ad_group_bids
             if method != 'PUT' or endpoint != '/sp/adGroups' or len(rows) != 1:
@@ -319,6 +420,12 @@ def guarded_write(client, method, endpoint, body, send, *, approved_ad_group_bid
         for cid, value in guard.reservations.items():
             day[cid] = max(day.get(cid, 0), value)
         ledger['budget_days'] = {k: v for k, v in days.items() if k >= today}
+        records = {k: v for k, v in ledger.get('daypart_restore', {}).items()
+                   if guard.now - v['at'] < 90 * 86400}
+        if method == 'PUT' and guard.daypart in NIGHT_MODES and endpoint in ('/sp/adGroups', '/sp/keywords'):
+            record_night_cuts(records, guard, endpoint, prepared[key])
+        if records or 'daypart_restore' in ledger:
+            ledger['daypart_restore'] = records
         audit_id = str(uuid4())
         audit = {'id': audit_id, 'at': guard.now, 'endpoint': endpoint, 'method': method,
                  'status': 'reserved', 'request': prepared, 'adjustments': guard.adjustments}
@@ -334,18 +441,31 @@ def guarded_write(client, method, endpoint, body, send, *, approved_ad_group_bid
         from amazon_results import batch_outcome
         audit['outcome'] = batch_outcome(response, key, len(rows))
         GCSState('profit-audit/' + audit_id).save(audit)
+        normal_bid = getattr(client, 'profit_normal_bid', None)
+        if method == 'POST' and endpoint in ('/sp/adGroups', '/sp/keywords') and type(normal_bid) in (int, float):
+            try:
+                if record_created_bids(records, endpoint, prepared[key], response, normal_bid, guard.now):
+                    ledger['daypart_restore'] = records
+                    store.save(ledger)
+            except Exception as exc:
+                # Amazon already accepted the entities; do not report that as a failed write.
+                logger.warning('Could not save normal bids for new entities: %s', type(exc).__name__)
         response['_profit_guard'] = {'audit_id': audit_id, 'adjustments': guard.adjustments}
         return response
 
 
-def bid_preflight(client, endpoint, row, *, data=None, policy=None, now=None):
+def bid_preflight(client, endpoint, row, *, data=None, policy=None, now=None, daypart=None):
     """Read-only proposal evaluation. Live writes always re-enter guarded_write."""
     data = GCSState('profit-data').read() if data is None else data
     if policy is None:
         raw = GCSState('profit-policy').read().get('policy')
         policy = Policy.model_validate(raw) if raw else None
     now = time.time() if now is None else now
-    guard = Guard(client, data, policy, {}, now)
+    ledger = {}
+    if daypart:
+        ledger = {'daypart_restore': GCSState('profit-write-guard').read().get('daypart_restore', {})}
+    guard = Guard(client, data, policy, ledger, now)
+    guard.daypart = daypart
     key, id_key = ENDPOINTS[endpoint]
     old = guard.old_entity(endpoint, row, 'PUT')
     merged = {**old, **row}
@@ -380,7 +500,17 @@ def bid_preflight(client, endpoint, row, *, data=None, policy=None, now=None):
         return {**result, 'status': 'blocked', 'reason': str(exc)}
 
 
-def apply_isolated_bids(client, endpoint, rows, *, apply_live=True):
+def apply_isolated_bids(client, endpoint, rows, *, apply_live=True, daypart=None):
+    """Apply rows independently; daypart marks scheduled, reversible bid changes."""
+    previous = getattr(client, 'profit_daypart_mode', None)
+    client.profit_daypart_mode = daypart
+    try:
+        return _apply_isolated_bids(client, endpoint, rows, apply_live, daypart)
+    finally:
+        client.profit_daypart_mode = previous
+
+
+def _apply_isolated_bids(client, endpoint, rows, apply_live, daypart):
     """Independent PUTs keep safe reductions available when increases are held.
 
     No retry is made after an ambiguous response. Each live row still passes the
@@ -388,13 +518,18 @@ def apply_isolated_bids(client, endpoint, rows, *, apply_live=True):
     """
     from amazon_results import batch_outcome
     key, id_key = ENDPOINTS[endpoint]
-    counts = dict(blocked=0, accepted=0, rejected=0, unconfirmed=0)
+    counts = dict(blocked=0, accepted=0, rejected=0, unconfirmed=0, busy=0)
     outcomes = []
     for row in rows:
         entry = {'id': str(row.get(id_key, ''))}
+        if counts['busy']:
+            # Already waited once for the lock; the next scheduled tick retries the rest.
+            counts['busy'] += 1
+            outcomes.append({**entry, 'status': 'not_sent', 'reason': 'lock_busy'})
+            continue
         try:
             if not apply_live:
-                check = bid_preflight(client, endpoint, row)
+                check = bid_preflight(client, endpoint, row, daypart=daypart)
                 counts['blocked'] += int(check['status'] == 'blocked')
                 outcomes.append(check)
                 continue
@@ -408,12 +543,16 @@ def apply_isolated_bids(client, endpoint, rows, *, apply_live=True):
         except GuardBlocked as exc:
             counts['blocked'] += 1
             outcomes.append({**entry, 'status': 'blocked', 'reason': str(exc)})
+        except StateBusy:
+            # Raised before anything is sent to Amazon.
+            counts['busy'] += 1
+            outcomes.append({**entry, 'status': 'not_sent', 'reason': 'lock_busy'})
         except Exception as exc:
             # Request/transport/storage errors must never be mislabeled safety holds.
             counts['unconfirmed'] += 1
             outcomes.append({**entry, 'status': 'unconfirmed', 'error_type': type(exc).__name__})
+    failed = counts['rejected'] + counts['unconfirmed'] + counts['busy']
+    status = ('execution_failure' if counts['rejected'] or counts['unconfirmed'] else
+              'lock_busy' if counts['busy'] else 'safety_hold' if counts['blocked'] else 'completed')
     return {**counts, 'submitted': len(rows), 'outcomes': outcomes,
-            'failed': counts['rejected'] + counts['unconfirmed'],
-            'success': not (counts['rejected'] or counts['unconfirmed']),
-            'status': 'safety_hold' if counts['blocked'] and not (counts['rejected'] or counts['unconfirmed'])
-                      else 'execution_failure' if counts['rejected'] or counts['unconfirmed'] else 'completed'}
+            'failed': failed, 'success': not failed, 'status': status}
