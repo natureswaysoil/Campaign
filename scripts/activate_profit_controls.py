@@ -148,7 +148,7 @@ def main():
             raise
         present = False
     gcloud('scheduler', 'jobs', 'update' if present else 'create', 'http', 'ppc-profit-tick',
-           '--location', region, '--project', project, '--schedule=*/15 * * * *', '--time-zone=America/New_York',
+           '--location', region, '--project', project, '--schedule=4-59/15 * * * *', '--time-zone=America/New_York',
            '--uri=' + url + '/api/automation/profit-tick', '--http-method=POST',
            ('--update-headers=' if present else '--headers=') + 'Content-Type=application/json,X-Daily-Optimizer-Token=' + token,
            '--message-body={"apply_live":true}', '--oidc-service-account-email=' + sa,

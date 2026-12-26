@@ -79,3 +79,16 @@ baseline/report JSON to recover a lock.
 
 Cloud Run rollout and real Amazon acceptance remain unverified until activation.
 Neither this PR nor tests change real ads. Tests use mocked Amazon and storage.
+
+## Shared write lock and staggered jobs
+
+Guarded writes wait up to 45 seconds for another job, then report `lock_busy` /
+`not_sent` instead of `unconfirmed`; the next tick retries. Locks are still never
+broken automatically. The hourly monitor alerts on any lock held over one hour.
+`setup-scheduler.sh` starts jobs at different minutes: bids :00, profit :04,
+harvest :08, opportunities :12, each repeating every 15 minutes.
+
+Opportunity launches are checked against the write guard before a campaign is
+created, and test budgets shrink to the saved exploration limit. Failed or held
+launches retry for three hours, then stay in the approval queue while the next
+day requests a new report. Reports pending over 12 hours are replaced.

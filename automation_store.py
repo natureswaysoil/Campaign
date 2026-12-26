@@ -5,6 +5,8 @@ another live run. See AUTOMATION_V2.md for recovery after a killed instance.
 """
 import json
 import os
+import sys
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -54,3 +56,25 @@ class GCSState:
             yield self.read()
         finally:
             self.lock.delete(if_generation_match=generation)
+
+
+@contextmanager
+def wait_locked(store, timeout, poll=1.0):
+    """Wait briefly for a live writer. Never breaks a lock; raises StateBusy at timeout."""
+    deadline = time.monotonic() + timeout
+    while True:
+        lock = store.locked()
+        try:
+            state = lock.__enter__()
+            break
+        except StateBusy:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(poll)
+    try:
+        yield state
+    except BaseException:
+        if not lock.__exit__(*sys.exc_info()):
+            raise
+    else:
+        lock.__exit__(None, None, None)

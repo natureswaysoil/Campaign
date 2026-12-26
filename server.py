@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import Body, Header, HTTPException
 from safety import live_requested
 from amazon_results import batch_outcome, create_keywords_verified
+from profit_guard import creating_with_normal_bid
 from fastapi.responses import HTMLResponse, JSONResponse
 
 import optimize_campaigns as optimizer_core
@@ -365,6 +366,9 @@ def _enrich_product_bid(
     fallback_bid = float(product.get("suggested_bid") or DEFAULT_FALLBACK_BID)
     keyword = _primary_keyword(raw_row, product)
     status = budget_protection_status()
+    # suggested_bid is adjusted for the current hour. The launch endpoint makes that
+    # adjustment itself, so the launch form must start from the unadjusted bid.
+    product["launch_bid"] = round(fallback_bid, 2)
 
     product["bid_mode"] = status["bid_mode"]
     product["bid_keyword"] = keyword
@@ -385,6 +389,7 @@ def _enrich_product_bid(
         low, high, applied = choose_budget_protected_bid(rec, fallback_bid)
         if low > 0 and high > 0:
             product["suggested_bid"] = applied
+            product["launch_bid"] = round(float(rec.get("suggested") or fallback_bid), 2)
             product["amazon_bid_low"] = low
             product["amazon_bid_high"] = high
             product["amazon_bid_suggested"] = rec.get("suggested")
@@ -496,6 +501,8 @@ def api_create_recommended_campaigns(
         _, _, protected_bid = choose_budget_protected_bid({}, base_bid)
         # protected_bid is already the safety ceiling. Never multiply above it.
         discovery_bid, exact_bid = _protected_launch_bids(protected_bid)
+        # Undiscounted bids, saved so campaigns launched at night recover by day.
+        normal_discovery_bid, normal_exact_bid = _protected_launch_bids(base_bid)
 
         raw_keywords = generate_keywords_for_product(product_row)
         exact_keywords = _select_exact_keywords(raw_keywords, max_exact_keywords)
@@ -546,9 +553,10 @@ def api_create_recommended_campaigns(
             existing_groups = client.list_ad_groups(discovery_campaign_id)
             discovery_ad_group_id = str(existing_groups[0].get("adGroupId") or "") if existing_groups else ""
             if not discovery_ad_group_id:
-                discovery_ad_group_id = _create_ad_group(
-                    client, discovery_campaign_id, "Auto Discovery", discovery_bid
-                )
+                with creating_with_normal_bid(client, normal_discovery_bid):
+                    discovery_ad_group_id = _create_ad_group(
+                        client, discovery_campaign_id, "Auto Discovery", discovery_bid
+                    )
             _ensure_product_ad(
                 client, discovery_campaign_id, discovery_ad_group_id, sku, asin
             )
@@ -560,9 +568,10 @@ def api_create_recommended_campaigns(
                 discovery_budget,
                 start_date,
             )
-            discovery_ad_group_id = _create_ad_group(
-                client, discovery_campaign_id, "Auto Discovery", discovery_bid
-            )
+            with creating_with_normal_bid(client, normal_discovery_bid):
+                discovery_ad_group_id = _create_ad_group(
+                    client, discovery_campaign_id, "Auto Discovery", discovery_bid
+                )
             _create_product_ad(client, discovery_campaign_id, discovery_ad_group_id, sku, asin)
 
         # 2) Controlled harvesting campaign: exact-only manual campaign.
@@ -572,7 +581,8 @@ def api_create_recommended_campaigns(
             existing_groups = client.list_ad_groups(exact_campaign_id)
             exact_ad_group_id = str(existing_groups[0].get("adGroupId") or "") if existing_groups else ""
             if not exact_ad_group_id:
-                exact_ad_group_id = _create_ad_group(client, exact_campaign_id, "Exact Winners", exact_bid)
+                with creating_with_normal_bid(client, normal_exact_bid):
+                    exact_ad_group_id = _create_ad_group(client, exact_campaign_id, "Exact Winners", exact_bid)
             _ensure_product_ad(
                 client, exact_campaign_id, exact_ad_group_id, sku, asin
             )
@@ -584,7 +594,8 @@ def api_create_recommended_campaigns(
                 exact_budget,
                 start_date,
             )
-            exact_ad_group_id = _create_ad_group(client, exact_campaign_id, "Exact Winners", exact_bid)
+            with creating_with_normal_bid(client, normal_exact_bid):
+                exact_ad_group_id = _create_ad_group(client, exact_campaign_id, "Exact Winners", exact_bid)
             _create_product_ad(client, exact_campaign_id, exact_ad_group_id, sku, asin)
 
         existing_exact_terms = {
@@ -601,7 +612,7 @@ def api_create_recommended_campaigns(
         )
         exact_keywords_created = 0
         if exact_rows:
-            outcome = create_keywords_verified(client, exact_rows)
+            outcome = create_keywords_verified(client, exact_rows, normal_bid=normal_exact_bid)
             if not outcome["success"]:
                 return JSONResponse({"success": False, "error": True,
                     "message": "Campaigns created but keyword insertion was incomplete",

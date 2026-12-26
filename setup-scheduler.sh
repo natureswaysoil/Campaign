@@ -24,20 +24,25 @@ if ! gcloud iam service-accounts describe "$SA_EMAIL" --project "$PROJECT_ID" >/
 fi
 gcloud run services add-iam-policy-binding "$SERVICE_NAME" --member="serviceAccount:${SA_EMAIL}" --role=roles/run.invoker --region "$REGION" --project "$PROJECT_ID"
 for job in ppc-daypart-tick ppc-harvest-tick ppc-opportunity-tick ppc-profit-tick; do
+  # Staggered: these jobs share one Amazon write lock.
   if [[ "$job" == ppc-daypart-tick ]]; then
     route=retune-tick
+    schedule='*/15 * * * *'
   elif [[ "$job" == ppc-harvest-tick ]]; then
     route=harvest-tick
+    schedule='8-59/15 * * * *'
   elif [[ "$job" == ppc-profit-tick ]]; then
     route=profit-tick
+    schedule='4-59/15 * * * *'
   else
     route=opportunity-tick
+    schedule='12-59/15 * * * *'
   fi
   verb=create
   header_flag=--headers
   if gcloud scheduler jobs describe "$job" --location "$REGION" --project "$PROJECT_ID" >/dev/null 2>&1; then verb=update; header_flag=--update-headers; fi
   gcloud scheduler jobs "$verb" http "$job" --location "$REGION" --project "$PROJECT_ID" \
-    --schedule='*/15 * * * *' --time-zone=America/New_York \
+    --schedule="$schedule" --time-zone=America/New_York \
     --uri="${SERVICE_URL}/api/automation/${route}" --http-method=POST \
     "${header_flag}=Content-Type=application/json,X-Daily-Optimizer-Token=${TOKEN}" \
     --message-body='{"apply_live":true}' --oidc-service-account-email="$SA_EMAIL" \

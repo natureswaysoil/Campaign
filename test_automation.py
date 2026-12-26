@@ -671,7 +671,8 @@ def test_opportunity_launch_recovers_paused_campaign_and_missing_target():
         'target_type': 'ASIN',
         'target': 'B012345678',
     }
-    with patch.object(opportunity_monitor, 'choose_budget_protected_bid', return_value=(.4, .8, .6)):
+    with patch.object(opportunity_monitor, 'choose_budget_protected_bid', return_value=(.4, .8, .6)), \
+            patch.object(opportunity_monitor, '_preflight_test', return_value=(5., .6)):
         result = opportunity_monitor.launch_opportunity(amazon, item)
     assert result['success'] is True
     amazon.create_targets.assert_called_once()

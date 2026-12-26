@@ -121,9 +121,10 @@ def retune_tick(payload, retune):
                     counts = result.get('bid_outcomes') or {}
                     category = ('unconfirmed_bid_update' if counts.get('unconfirmed') else
                                 'rejected_bid_update' if counts.get('rejected') else
+                                'lock_busy' if counts.get('busy') else
                                 'stale_metrics' if retryable else 'retune_failed')
                     result.update(success=False, status='execution_failure', diagnostic={
-                        'phase': phase, 'category': category, 'retryable': category == 'stale_metrics',
+                        'phase': phase, 'category': category, 'retryable': category in ('stale_metrics', 'lock_busy'),
                         'http_status': response.status_code})
                     response = JSONResponse(result, status_code=response.status_code)
                 _record_outcome(store, state, result)

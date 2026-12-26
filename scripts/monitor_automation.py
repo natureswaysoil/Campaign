@@ -75,6 +75,20 @@ def read_states():
             sync = subprocess.run(['gcloud', 'storage', 'cat', sync_uri],
                                   check=True, capture_output=True, text=True)
             states[uri.split('/')[-2]]['profit_sync'] = sync_summary(json.loads(sync.stdout))
+    # No match exits nonzero; that simply means no job is running.
+    locks = subprocess.run(['gcloud', 'storage', 'ls', f'gs://{bucket}/*/*.lock'],
+                           check=False, capture_output=True, text=True)
+    for uri in locks.stdout.splitlines():
+        name = uri.rsplit('/', 1)[-1].removesuffix('.lock')
+        if not uri.startswith('gs://') or not re.fullmatch(r'[a-z-]{1,40}', name):
+            continue
+        # A lock can be released between listing and reading it.
+        held = subprocess.run(['gcloud', 'storage', 'cat', uri], check=False, capture_output=True, text=True)
+        try:
+            started = datetime.fromisoformat(json.loads(held.stdout)['started_at']).timestamp()
+        except (ValueError, KeyError, TypeError):
+            continue
+        states.setdefault(uri.split('/')[-2], {}).setdefault('locks', {})[name] = started
     return states
 
 
@@ -115,7 +129,7 @@ def summarize(states, now=None):
                     if diagnostic.get('category') in {
                         'terminal_report', 'pending_timeout', 'missing_download_url', 'report_unavailable',
                         'http_error', 'invalid_report', 'no_campaign_metrics', 'unexpected_error', 'unconfirmed_bid_update',
-                        'rejected_bid_update', 'stale_metrics', 'retune_failed',
+                        'rejected_bid_update', 'stale_metrics', 'retune_failed', 'lock_busy',
                     }:
                         entry['diagnostic']['category'] = diagnostic['category']
                     if type(diagnostic.get('http_status')) is int and 400 <= diagnostic['http_status'] <= 599:
@@ -151,6 +165,9 @@ def summarize(states, now=None):
                 entry['verification'] = 'No recorded apply result yet; live changes unverified'
                 alerts.append(f'{kind} has no recorded apply result')
             output[kind] = entry
+        for name, started in workflows.get('locks', {}).items():
+            if now - started > 3600:
+                alerts.append(f'{name} lock held {round((now - started) / 3600, 1)} hours; see lock recovery in AUTOMATION_V2.md')
         output['alerts'] = alerts
         profiles.append(output)
     return {'checked_at': datetime.fromtimestamp(now, ZoneInfo('America/New_York')).isoformat(),
