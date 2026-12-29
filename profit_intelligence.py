@@ -34,8 +34,11 @@ class Policy(StrictModel):
     product_exploration: dict[str, ProductExploration] = Field(default_factory=dict)
     currency: Literal['USD'] = 'USD'
     timezone: str = ET.key
-    target_acos: float = Field(default=.25, gt=0, le=1)
-    profit_reserve: float = Field(default=.10, ge=0, lt=1)
+    # ~25% COGS + typical Amazon fees (~15%) + shipping/other (~10%) → ~50% total non-ad costs,
+    # ~50% contribution margin. 35% target ACOS leaves ~15% buffer; with 5% reserve the
+    # effective ceiling is still margin-safe. Pure 25% costs (no fees) would allow higher.
+    target_acos: float = Field(default=.35, gt=0, le=1)
+    profit_reserve: float = Field(default=.05, ge=0, lt=1)
     max_cpc: float = Field(default=2.50, gt=0, le=100)
     min_cpc: float = Field(default=.02, gt=0, le=1)
     attribution_days: int = Field(default=14, ge=14, le=30)
@@ -119,7 +122,7 @@ class Metric(StrictModel):
             raise ValueError('Placement required')
         if self.grain == 'hourly' and (self.hour is None or self.utc_offset not in ('-04:00', '-05:00', '-06:00', '-07:00', '-08:00', '-09:00', '-10:00')):
             raise ValueError('Hourly buckets require Eastern hour and UTC offset')
-        if self.observed_at > time.time() + 300 or self.date > datetime.now(ET).date():
+        if self.observed_at > time.time() + 300 or self.date > datetime.fromtimestamp(time.time(), ET).date():
             raise ValueError('Future metrics')
         return self
 
