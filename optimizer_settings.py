@@ -9,7 +9,8 @@ class BidSettings(BaseModel):
     protect: float = Field(default=.35, gt=0, le=1)
     taper: float = Field(default=.45, gt=0, le=1)
     prime: float = Field(default=1.15, gt=0, le=2)
-    acos_ceiling: float = Field(default=.30, gt=0, le=1)
+    # Matches Policy.target_acos default (35%) for ~25% COGS + typical Amazon fees.
+    acos_ceiling: float = Field(default=.35, gt=0, le=1)
     min_spend: float = Field(default=20, ge=0)
     reduce: float = Field(default=.75, gt=0, le=1)
     severe: float = Field(default=.50, gt=0, le=1)
@@ -41,7 +42,7 @@ def effective_settings(policy):
     return {'profit_policy': policy, 'profit_policy_source': 'saved Profit dashboard policy',
             'daypart': daypart.model_dump(), 'daypart_source': 'validated runtime environment or defaults',
             'daypart_timezone': 'America/New_York',
-            'retune_acos_ceiling': min(.30, daypart.acos_ceiling),
+            'retune_acos_ceiling': min(.35, daypart.acos_ceiling),
             'report_timezone': (policy or {}).get('timezone'),
             'winner_acos': {'runtime_limit': float(os.getenv('WINNER_MAX_ACOS', '.35')),
                             'dashboard_limit': (policy or {}).get('target_acos'),
