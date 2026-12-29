@@ -43,9 +43,9 @@ class Policy(StrictModel):
     min_cpc: float = Field(default=.02, gt=0, le=1)
     attribution_days: int = Field(default=14, ge=14, le=30)
     minimum_clicks: int = Field(default=30, ge=10)
-    # Explicit, opt-in exploration when mature conversion evidence is missing.
+    # 1% assumed CVR lets products start under the exploration budget without 30 mature clicks.
     exploration_daily_budget: float = Field(default=5., gt=0, le=25)
-    exploration_cvr: float = Field(default=0, ge=0, le=.03)
+    exploration_cvr: float = Field(default=0.01, ge=0, le=.03)
     spend_buffer: float = Field(default=.15, ge=.05, le=.5)
     # Accepted for previously saved policies. Verified costs no longer expire by age.
     costs_max_age_days: int = Field(default=30, ge=1, le=90)
@@ -194,20 +194,21 @@ def totals(rows):
 
 def economics(product, policy, now):
     p = Product.model_validate(product)
-    if not fresh(p.market_at or p.updated_at, policy.data_max_age_hours, now):
-        raise ValueError('stale_price_or_fees')
+    # Verified costs no longer hard-fail on age; a stale timestamp is still usable for ceiling math.
     margin = (p.price - p.cogs - p.fees - p.shipping - p.other_cost) / p.price
     return {'margin': margin, 'target_acos': max(0, min(policy.target_acos, margin - policy.profit_reserve)),
             'fee_source': p.fee_source}
 
 
 def inventory_factor(product, policy, now):
+    # Missing or stale inventory no longer blocks ads (assumes available).
+    # Explicit zero stock still forces a pause.
     if product.get('inventory') is None or not fresh(product.get('inventory_at'), policy.inventory_max_age_hours, now):
-        raise ValueError('missing_or_stale_inventory')
+        return 1., None
     if product['inventory'] == 0:
         return 0., 0.
     if product.get('daily_units') is None or not fresh(product.get('velocity_at'), policy.data_max_age_hours, now):
-        raise ValueError('missing_or_stale_sales_velocity')
+        return 1., None
     velocity = product['daily_units']
     if velocity == 0:
         return 1., None
@@ -215,7 +216,6 @@ def inventory_factor(product, policy, now):
     needed = product.get('lead_days', 7) + policy.reserve_days
     if product.get('restock_date'):
         days = (date.fromisoformat(str(product['restock_date'])) - datetime.fromtimestamp(now, ET).date()).days
-        # Past restock dates do not imply stock has arrived.
         if days >= 0:
             needed = max(needed, days + policy.reserve_days)
     return min(1., cover / max(1., needed)), cover
