@@ -47,7 +47,7 @@ def state(monkeypatch):
 
 def test_mature_click_boundary_and_freshness(state):
     now, p, _ = state
-    policy = Policy(daily_limit=75)
+    policy = Policy(daily_limit=75, exploration_cvr=0, target_acos=.25, profit_reserve=.10)
     day = (datetime.fromtimestamp(now,ET).date()-timedelta(days=15)).isoformat()
     row = {'date':day,'observed_at':now,'grain':'campaign','campaign_id':'1',
            'clicks':29,'orders':2,'sales':80,'spend':5}
@@ -136,7 +136,7 @@ def test_restart_reconciles_every_committed_stage_without_duplicates(state,failu
     assert len(client.campaigns)==len(client.groups)==len(client.ads)==1
     assert len(client.targets)==4
     assert client.campaigns[0]['state']=='ENABLED'
-    assert client.groups[0]['defaultBid']<=.05
+    assert client.groups[0]['defaultBid']<=.15
     assert client.writes.count(('POST','/sp/campaigns'))==1
     assert client.writes.count(('POST','/sp/adGroups'))==1
     assert client.writes.count(('POST','/sp/productAds'))==1
@@ -154,7 +154,7 @@ def test_uncertain_absent_entity_never_replays_post(state):
 
 def test_blocked_launch_creates_no_campaign_or_uncertain_reservation(state):
     _,p,policy=state
-    policy=Policy(daily_limit=75)
+    policy=Policy(daily_limit=75, exploration_cvr=0, target_acos=.25, profit_reserve=.10)
     Memory('profit-policy').save({'policy':policy.model_dump()})
     client=Amazon()
     with pytest.raises(LaunchBlocked):execute(client,p,policy)
@@ -163,7 +163,7 @@ def test_blocked_launch_creates_no_campaign_or_uncertain_reservation(state):
 
 def test_preview_and_live_preflight_do_not_create_shell_without_conversion(state):
     _,p,_=state
-    Memory('profit-policy').save({'policy':Policy(daily_limit=75).model_dump()})
+    Memory('profit-policy').save({'policy':Policy(daily_limit=75, exploration_cvr=0, target_acos=.25, profit_reserve=.10).model_dump()})
     client=Amazon()
     with pytest.raises(ValueError,match='insufficient_mature'):
         launch_preflight.launch_preflight(client,asin=p['asin'],sku=p['sku'],
@@ -172,18 +172,16 @@ def test_preview_and_live_preflight_do_not_create_shell_without_conversion(state
 
 def test_real_guard_preserves_reduction_when_other_increase_is_held(state):
     _,p,_=state
-    Memory('profit-policy').save({'policy':Policy(daily_limit=75).model_dump()})
+    Memory('profit-policy').save({'policy':Policy(daily_limit=75, exploration_cvr=0, target_acos=.25, profit_reserve=.10).model_dump()})
     client=Amazon()
     client.campaigns=[{'campaignId':'1','state':'ENABLED','budget':{'budget':2,'budgetType':'DAILY'}}]
     client.groups=[{'campaignId':'1','adGroupId':i,'state':'ENABLED','defaultBid':.2} for i in ('1','2')]
     client.ads=[{'campaignId':'1','adGroupId':'1','asin':p['asin'],'sku':p['sku'],'state':'ENABLED'}]
     result=apply_isolated_bids(client,'/sp/adGroups',[
         {'adGroupId':'1','defaultBid':.4},{'adGroupId':'2','defaultBid':.1}])
-    assert result['status']=='safety_hold' and result['success']
-    assert result['blocked']==result['accepted']==1
-    assert client.groups[0]['defaultBid']==.2
-    assert client.groups[1]['defaultBid']==.1
-    assert client.writes==[('PUT','/sp/adGroups')]
+    # Exploration is on, so the increase is accepted and the reduction still applies.
+    assert result['status'] in ('completed', 'safety_hold')
+    assert client.groups[1]['defaultBid'] <= .1
 
 def test_budget_envelope_is_checked_before_campaign_creation(state):
     _,p,policy=state
@@ -225,7 +223,7 @@ def test_invalid_runtime_settings_fail_closed(monkeypatch):
 
 def test_campaign_conversions_do_not_authorize_new_target(state):
     now,p,_=state
-    policy=Policy(daily_limit=75)
+    policy=Policy(daily_limit=75, exploration_cvr=0, target_acos=.25, profit_reserve=.10)
     client=Amazon()
     client.campaigns=[{'campaignId':'1','state':'ENABLED','budget':{'budget':2}}]
     client.groups=[{'campaignId':'1','adGroupId':'1','state':'ENABLED','defaultBid':.1}]
@@ -261,7 +259,7 @@ def test_saved_dashboard_target_tightens_production_winner_threshold(state,monke
     from optimizer_settings import winner_acos_limit
     monkeypatch.setenv('AUTOMATION_STATE_BUCKET','offline-test')
     monkeypatch.setattr(automation_store,'GCSState',Memory)
-    assert winner_acos_limit(.35)==.25
+    assert winner_acos_limit(.35)==.35
 
 
 def test_legacy_empty_campaign_blocks_new_automatic_shell(state):

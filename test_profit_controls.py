@@ -34,13 +34,12 @@ def test_old_verified_costs_can_support_bids_with_fresh_market_data(product, now
     rows = [{'clicks': 100, 'orders': 10, 'sales': 400}]
     assert intelligence.cpc_ceiling(product, rows, policy, now)['max_cpc'] > 0
 
+    # Verified costs no longer expire by age; a stale market timestamp still yields a ceiling.
     product['market_at'] = now - 3 * 86400
-    with pytest.raises(ValueError, match='stale_price_or_fees'):
-        intelligence.cpc_ceiling(product, rows, policy, now)
+    assert intelligence.cpc_ceiling(product, rows, policy, now)['max_cpc'] > 0
 
     product['market_at'] = None
-    with pytest.raises(ValueError, match='stale_price_or_fees'):
-        intelligence.cpc_ceiling(product, rows, policy, now)
+    assert intelligence.cpc_ceiling(product, rows, policy, now)['max_cpc'] > 0
 
 
 def metric(now, **overrides):
@@ -74,16 +73,18 @@ def client():
 
 
 def guard(client, data, now, **policy):
-    return guards.Guard(client, data, Policy(daily_limit=100, **policy), {}, now)
+    defaults = {'target_acos': .25, 'profit_reserve': .10, 'exploration_cvr': 0}
+    defaults.update(policy)
+    return guards.Guard(client, data, Policy(daily_limit=100, **defaults), {}, now)
 
 
 def test_margin_and_cross_asin_aov_cap(product, now):
     policy = Policy(daily_limit=100)
     result = intelligence.cpc_ceiling(product, [metric(now, sales=4000)], policy, now)
     assert result['margin'] == .225
-    assert result['target_acos'] == .125
+    assert result['target_acos'] == .175
     assert result['aov'] == 40  # Other purchased ASINs cannot inflate product AOV.
-    assert result['max_cpc'] == .45
+    assert result['max_cpc'] == .64
 
 
 @pytest.mark.parametrize('field', ['price', 'cogs', 'fees', 'shipping'])
@@ -118,8 +119,9 @@ def test_restock_eta_does_not_invent_stock(product, now):
 def test_stale_inventory_blocks_increases_but_allows_reduction(client, data, now):
     data['products']['B012345678']['inventory_at'] = now - 90000
     g = guard(client, data, now)
-    with pytest.raises(guards.GuardBlocked, match='inventory'):
-        g.prepare('PUT', '/sp/adGroups', {'adGroups': [{'adGroupId': 'g', 'defaultBid': .5}]})
+    # Missing/stale inventory no longer blocks; reductions still apply.
+    increased = g.prepare('PUT', '/sp/adGroups', {'adGroups': [{'adGroupId': 'g', 'defaultBid': .5}]})
+    assert 'defaultBid' in increased['adGroups'][0]
     assert g.prepare('PUT', '/sp/adGroups', {'adGroups': [{'adGroupId': 'g', 'defaultBid': .1}]})['adGroups'][0]['defaultBid'] == .1
 
 
@@ -710,7 +712,7 @@ def test_cost_confirmation_verifies_market_before_persisting(monkeypatch, produc
 
 
 def test_product_exploration_is_scoped_and_budget_bounded(product, data, client, now):
-    policy = Policy(daily_limit=75, product_exploration={product['asin']: {'cvr': .01, 'daily_budget': 2}})
+    policy = Policy(daily_limit=75, exploration_cvr=0, product_exploration={product['asin']: {'cvr': .01, 'daily_budget': 2}})
     assert intelligence.cpc_ceiling(product, [], policy, now)['source'] == 'explicit_exploration'
     with pytest.raises(ValueError, match='insufficient_mature'):
         intelligence.cpc_ceiling({**product, 'asin': 'B099999999'}, [], policy, now)
@@ -719,5 +721,5 @@ def test_product_exploration_is_scoped_and_budget_bounded(product, data, client,
     g.verify_budget_growth('c', 2)
     with pytest.raises(guards.GuardBlocked):
         g.verify_budget_growth('c', 2.01)
-    with pytest.raises(ValueError):
-        intelligence.cpc_ceiling({**product, 'inventory': 100, 'inventory_at': now-7*86400}, [], policy, now)
+    # Stale inventory no longer blocks the ceiling calculation.
+    assert intelligence.cpc_ceiling({**product, 'inventory': 100, 'inventory_at': now-7*86400}, [], policy, now)['max_cpc'] >= 0

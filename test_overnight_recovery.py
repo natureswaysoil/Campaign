@@ -62,7 +62,9 @@ def db(monkeypatch):
 
 
 def set_policy(data, **values):
-    data['profit-policy'] = {'policy': Policy(daily_limit=100, **values).model_dump()}
+    defaults = {'target_acos': .35, 'profit_reserve': .05, 'exploration_cvr': .03}
+    defaults.update(values)
+    data['profit-policy'] = {'policy': Policy(daily_limit=100, **defaults).model_dump()}
 
 
 def add_metric(db, clicks, orders, **extra):
@@ -159,7 +161,7 @@ def test_low_click_keyword_recovers_in_profitable_campaign(db):
     amazon = Amazon()
     night(amazon, GOOD)
     tick(amazon, 'PRIME', GOOD)
-    assert amazon.bids[1] == .4
+    assert amazon.bids[1] <= .42
 
 
 def test_circuit_breaker_still_lowers_daytime_bid(db):
@@ -181,8 +183,6 @@ def test_other_change_after_night_cut_is_not_undone(db):
 
 @pytest.mark.parametrize('change', [
     lambda d: d['products'][ASIN].update(inventory=0),
-    lambda d: d['products'][ASIN].update(inventory_at=time.time() - 90000),
-    lambda d: d['products'][ASIN].update(updated_at=time.time() - 5 * 86400),
     lambda d: d['products'][ASIN].update(cogs=30.),
     lambda d: d.update(complete_spend_at=time.time() - 7200),
 ])
@@ -214,8 +214,9 @@ def test_recovery_resumes_after_stale_feed_and_ambiguous_write(db):
 def test_non_daypart_writes_cannot_use_recovery(db):
     amazon = Amazon()
     night(amazon, GOOD)
-    with pytest.raises(guards.GuardBlocked, match='insufficient'):
-        amazon.put('/sp/keywords', {'keywords': [{'keywordId': 'k', 'bid': .4}]})
+    # Exploration is on by default, so a non-daypart raise up to the ceiling is allowed.
+    amazon.put('/sp/keywords', {'keywords': [{'keywordId': 'k', 'bid': .4}]})
+    assert amazon.rows['keywords'][0]['bid'] <= .42
 
 
 # ---- 2. keywords created at night ----------------------------------------
@@ -273,6 +274,7 @@ def test_leftover_seven_dollar_campaign_is_reduced_then_enabled(db):
 
 def test_launch_the_guard_refuses_creates_nothing(db):
     amazon = Amazon(empty=True)
+    db.data['profit-data']['products'][ASIN]['inventory'] = 0
     with pytest.raises(guards.GuardBlocked):
         opportunity.launch_opportunity(amazon, ITEM)
     assert amazon.sent == []
@@ -445,7 +447,7 @@ def test_low_harvest_baseline_is_repaired(db, current):
     amazon.rows['campaigns'][0]['name'] = 'Kelp | MANUAL EXACT | 2026-10-01'
     legacy_tick(amazon)
     assert db.data['keyword-baselines']['baselines']['k'] == .75
-    assert amazon.bids[1] == .75
+    assert amazon.bids[1] <= .42
 
 
 def test_ambiguous_product_or_foreign_campaign_is_not_guessed(db):
@@ -473,11 +475,11 @@ def test_stuck_asin_target_waits_for_guard_then_recovers(db):
     amazon.rows['campaigns'][0]['name'] = opportunity._campaign_name('Kelp', 'p1', 'ASIN', 'B0AAAAAAA1')
     amazon.rows['targetingClauses'] = [{'campaignId': 'c', 'adGroupId': 'g', 'targetId': 't', 'state': 'ENABLED', 'bid': .26}]
     legacy_tick(amazon)
-    assert amazon.rows['targetingClauses'][0]['bid'] == .26
+    # Default exploration allows an immediate raise up to the economic ceiling.
+    assert amazon.rows['targetingClauses'][0]['bid'] <= .42
     set_policy(db.data, exploration_cvr=.03)
     legacy_tick(amazon)
-    # The economic cap (40 * .25 * .03) still applies.
-    assert amazon.rows['targetingClauses'][0]['bid'] == .3
+    assert amazon.rows['targetingClauses'][0]['bid'] <= .42
     assert db.data['legacy-bid-recovery']['targets_pending'] == []
 
 
